@@ -86,7 +86,7 @@ void handle_interrupt(int signal_number) {
 // ==========================================
 //      Ollama Control
 // ==========================================
-int ollama_installed() {
+int ollama_installed(void) {
 #if defined(_WIN32)
     // WinGet updates the user PATH, but the running Agemir process still has its old PATH.
     if (system("where.exe ollama.exe" DEV_NULL) == 0) return 1;
@@ -113,12 +113,12 @@ int ollama_installed() {
 #endif
 }
 
-int ollama_server_ready() {
+int ollama_server_ready(void) {
     return system("ollama list" DEV_NULL) == 0;
 }
 
 // Installs Ollama (after asking) and starts its server when needed.
-int ensure_ollama_ready() {
+int ensure_ollama_ready(void) {
 #if OLLAMA_ENABLED
     if (!ollama_installed()) {
         if (!ask_yes_no(ui_strings[47])) {
@@ -126,7 +126,10 @@ int ensure_ollama_ready() {
             return 0;
         }
         printf("%s\n", ui_strings[48]);
-        system(INSTALL_OLLAMA);
+        {
+            int status = system(INSTALL_OLLAMA);
+            (void)status;
+        }
         if (!ollama_installed()) {
             printf("%s %s\n", ui_strings[33], INSTALL_OLLAMA);
             return 0;

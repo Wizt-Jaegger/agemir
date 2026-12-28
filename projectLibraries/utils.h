@@ -229,14 +229,14 @@ void read_line(char* buffer, size_t size) {
     buffer[strcspn(buffer, "\r\n")] = '\0';
 }
 
-int read_int() {
+int read_int(void) {
     char line[32];
     int value;
     read_line(line, sizeof(line));
     return sscanf(line, "%d", &value) == 1 ? value : -1;
 }
 
-void wait_for_enter() {
+void wait_for_enter(void) {
     char discard[8];
     printf("\n[Enter]");
     read_line(discard, sizeof(discard));
@@ -324,7 +324,7 @@ void sleep_seconds(int seconds) {
 }
 
 // Total physical memory in MB, 0 when it cannot be read.
-long total_ram_mb() {
+long total_ram_mb(void) {
 #if defined(_WIN32)
     MEMORYSTATUSEX status;
     status.dwLength = sizeof(status);
@@ -354,12 +354,12 @@ long total_ram_mb() {
 // ==========================================
 //      Display Helpers
 // ==========================================
-void clean_screen() {
+void clean_screen(void) {
     int status = system(CLEAN);
     (void)status;
 }
 
-void project_title() {
+void project_title(void) {
     clean_screen();
     printf("--- Agemir (%s) ---\n%s\n", OS_NAME, ui_strings[0]);
     printf("%s %s!\n\n", ui_strings[17], username);
@@ -548,7 +548,7 @@ int config_project_at(int index, char* name, size_t name_size, char* path, size_
     return found;
 }
 
-int config_project_count() {
+int config_project_count(void) {
     char name[64];
     char path[512];
     int count = 0;

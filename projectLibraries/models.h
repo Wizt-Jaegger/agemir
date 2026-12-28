@@ -21,7 +21,7 @@ typedef struct {
 ModelInfo catalog[MAX_MODELS];
 int catalog_count = 0;
 
-void load_model_catalog() {
+void load_model_catalog(void) {
     catalog_count = 0;
 
     FILE *f = fopen(MODELS_PATH, "r");

@@ -53,7 +53,7 @@ double benchmark_sample(int sample) {
 }
 #endif
 
-int run_hardware_benchmark() {
+int run_hardware_benchmark(void) {
     double eval_rate = 24.5;
 #if OLLAMA_ENABLED
     const char* host = getenv("OLLAMA_HOST");
@@ -68,11 +68,17 @@ int run_hardware_benchmark() {
     if (!ensure_model(BENCHMARK_MODEL)) return 0;
 
     printf("%s\n", ui_strings[7]);
-    system("ollama --version");
+    {
+        int status = system("ollama --version");
+        (void)status;
+    }
     printf("Model: %s | Context: 2048 | Output: 128 tokens per sample\n", BENCHMARK_MODEL);
     double rates[3];
     int valid = benchmark_sample(0) > 0.0;
-    if (valid) system("ollama ps");
+    if (valid) {
+        int status = system("ollama ps");
+        (void)status;
+    }
     for (int i = 0; valid && i < 3; i++) {
         rates[i] = benchmark_sample(i + 1);
         valid = rates[i] > 0.0;
@@ -126,7 +132,7 @@ int prompt_language(int allow_cancel) {
     return lang;
 }
 
-int get_or_prompt_language() {
+int get_or_prompt_language(void) {
     int lang = config_get_int("language", 0);
     if (lang >= 1 && lang <= 5) {
         return lang;
@@ -137,7 +143,7 @@ int get_or_prompt_language() {
     return lang;
 }
 
-void get_or_prompt_username() {
+void get_or_prompt_username(void) {
     if (config_get("username", username, sizeof(username))) {
         return;
     }
@@ -232,7 +238,7 @@ static void agemir_resolve_provider_model(ProviderKind kind, int benchmark_rate,
 // ==========================================
 //      Settings
 // ==========================================
-void change_name() {
+void change_name(void) {
     char name[64];
     printf("%s ", ui_strings[16]);
     read_line(name, sizeof(name));
@@ -245,7 +251,7 @@ void change_name() {
     printf("%s\n", ui_strings[46]);
 }
 
-void change_language() {
+void change_language(void) {
     int lang = prompt_language(1);
     if (lang == 0) return;
 
@@ -556,7 +562,7 @@ void settings_menu(int benchmark_tps) {
 // ==========================================
 //      Menu Actions
 // ==========================================
-void generate_template() {
+void generate_template(void) {
     if (file_exists(TEMPLATE_OUTPUT)) {
         printf("%s %s\n", ui_strings[24], TEMPLATE_OUTPUT);
     } else if (copy_file(TEMPLATE_SOURCE, TEMPLATE_OUTPUT)) {
@@ -568,7 +574,7 @@ void generate_template() {
     printf("%s\n", ui_strings[25]);
 }
 
-void import_template() {
+void import_template(void) {
     char template_path[512];
     char project_path[512];
 
