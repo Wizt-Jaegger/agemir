@@ -75,6 +75,13 @@ test('test-provider-sim', test_provider_sim)
 test_layered_planner = executable('test-layered-planner',
   'tests/test_layered_planner.c',
   c_args: ['-DOLLAMA_ENABLED=0'],
-  dependencies: [cjson_dep],
+  dependencies: [cjson_dep, curl_dep],
   include_directories: include_directories('.'))
 test('test-layered-planner', test_layered_planner)
+
+test_layered_builder = executable('test-layered-builder',
+  'tests/test_layered_builder.c',
+  c_args: ['-DOLLAMA_ENABLED=1'],
+  dependencies: [cjson_dep, curl_dep],
+  include_directories: include_directories('.'))
+test('test-layered-builder', test_layered_builder)
