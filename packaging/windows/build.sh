@@ -17,6 +17,18 @@ for command_name in meson ninja ldd; do
         exit 2
     }
 done
+# Requires MSYS2 UCRT64 libcurl package: mingw-w64-ucrt-x86_64-curl
+if command -v pkg-config >/dev/null 2>&1; then
+    pkg-config --exists libcurl || {
+        echo "Missing required dependency: libcurl (install mingw-w64-ucrt-x86_64-curl)" >&2
+        exit 2
+    }
+elif command -v pkgconf >/dev/null 2>&1; then
+    pkgconf --exists libcurl || {
+        echo "Missing required dependency: libcurl (install mingw-w64-ucrt-x86_64-curl)" >&2
+        exit 2
+    }
+fi
 
 if [[ -f "$build_dir/meson-private/coredata.dat" ]]; then
     meson configure "$build_dir" --prefix=/ --buildtype=release
@@ -56,6 +68,7 @@ cat >"$bundle_dir/Agemir.cmd" <<'EOF'
 setlocal
 set "AGEMIR_RESOURCE_DIR=%~dp0resources"
 set "AGEMIR_CONFIG_FILE=%APPDATA%\Agemir\config.txt"
+set "AGEMIR_CREDENTIALS_FILE=%APPDATA%\Agemir\credentials.txt"
 set "GTK_DATA_PREFIX=%~dp0"
 set "GTK_EXE_PREFIX=%~dp0"
 set "GSETTINGS_SCHEMA_DIR=%~dp0share\glib-2.0\schemas"

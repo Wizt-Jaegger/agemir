@@ -31,6 +31,7 @@
 - [Pause and resume](#-pause-and-resume)
 - [Template format](#-template-format)
 - [Models](#-models)
+- [Providers & credentials](#-providers--credentials)
 - [Graphical projects](#-graphical-projects)
 - [Terminal access](#-terminal-access)
 - [Project structure](#-project-structure)
@@ -47,7 +48,7 @@ Local models need a lot of RAM, and their context degrades in long chats. Agemir
 | Problem | Agemir's solution |
 |---|---|
 | 🧠 Context degrades in long chats | Every task runs in a **fresh, short-lived** model session |
-| 💾 High RAM usage | The model is **unloaded after each task** (`ollama stop`) |
+| 💾 High RAM usage | The model stays warm during a task's retries (`keep_alive_seconds = 300`) and is **unloaded after each task** via `POST /api/chat` with `keep_alive: 0` (`provider_unload_model()`) |
 | 📂 Lost progress | All state lives in **plain files** you can read and edit |
 
 ## 🚀 Quick start
@@ -84,8 +85,8 @@ Option **2** → fill in the template → option **4** to import it.
 
 Option **5**. Give a **name**, a **location** and a **description** (finish with an empty line), and say whether the project is **graphical**.
 
-1. The agent writes the template.
-2. Agemir checks it with the **real parser** (up to **5 tries**, feeding the errors back to the model).
+1. The agent runs a **layered planning pipeline**: Layer 0 probes the environment (`env_probe.h`), Stages 1–3 generate structured JSON following JSON Schemas (`planner_schemas.h`), deterministic C validation checks and repairs each stage, and the validated spec is compiled into an Agemir template.
+2. Agemir checks the compiled template with the **real parser**.
 3. It is saved as `<name>_gen_template.txt` inside the project folder, then imported.
 
 > [!TIP]
@@ -95,13 +96,13 @@ The project is registered in `config.txt` as `project:NAME:PATH`.
 
 ## ⚙️ How each task works
 
-1. 📦 **A payload is built:** project context, style, files already built, the goal, the files in `READS`, UI templates and asset links (graphical tasks), the current file and the task itself.
-2. 🤖 **It is piped to `ollama run`.** The reply must contain **one fenced code block**, which is written to `FILE`.
-3. ✅ **`VERIFY`** (if any) runs in the project folder. On failure, the error goes back to the model.
+1. 📦 **A payload is built:** project context, style, project tree context (`MAX_PROJECT_TREE_BYTES` = 2000), files already built, the goal, the files in `READS`, UI templates and asset links (graphical tasks), the current file (within configurable file budgets: 16 KB local / 64 KB online), rolling retry memory (`MAX_RETRY_HISTORY_BYTES` = 1200) on retries, and the task itself.
+2. 🤖 **It is sent to the active provider** (`ollama` by default, or an optional online API provider). Responses support **truncation-safe edit mode** as well as a single fenced code block written to `FILE`.
+3. ✅ **`VERIFY`** (if any) runs in the project folder. On failure, the error goes back to the model for **warm retries** with rolling retry memory.
 4. 🔁 **Up to 5 attempts per task.** Every attempt is logged in `<project>/logs/<file>.attemptN.log`.
 5. 🛑 **A task that fails 5 times stops the whole run**, because later tasks depend on it. Its file is restored, the state is saved and you are told where the logs are. Fix the problem and run the agent again: it **resumes from that task**.
-6. ⚠️ **A fatal Ollama error** (for example, not enough memory) stops at once with a tip to pick a smaller model in Settings.
-7. 🧹 **The model is unloaded** with `ollama stop` after each task to free RAM.
+6. ⚠️ **A fatal provider/Ollama error** (for example, not enough memory) stops at once with a tip to pick a smaller model in Settings.
+7. 🧹 **For local Ollama runs, the model is unloaded** once after the task's retry loop finishes (and once at the end of multi-stage project generation) via HTTP `POST /api/chat` with `keep_alive: 0` (`provider_unload_model()`), while staying warm across retries (`keep_alive_seconds = 300`).
 
 ## ⏸️ Pause and resume
 
@@ -119,7 +120,7 @@ The project is registered in `config.txt` as `project:NAME:PATH`.
 | Keyword | Meaning |
 |---|---|
 | `PROJECT_NAME` / `OBJECTIVE` / `TECH_STACK` / `RULES` | Project description (`OBJECTIVE`, `TECH_STACK` and `RULES` may be repeated) |
-| `STYLE: ... END_STYLE` | Snippets or an API contract the model should follow |
+| `STYLE: ... END_STYLE` | Snippets or an API contract the model should follow (up to `MAX_STYLE_BYTES = 8192`) |
 | `GOAL:` | Groups related tasks |
 | `TASK:` | One small job |
 | `FILE:` | File the task writes (relative path) |
@@ -153,6 +154,22 @@ On Windows, Agemir checks the standard per-user Ollama directory when the curren
 > [!TIP]
 > Ollama's default context window is small. If long tasks look truncated, raise it with `OLLAMA_CONTEXT_LENGTH` or `num_ctx`.
 
+## 🔌 Providers & credentials
+
+Agemir is **offline-first**: local `ollama` is the default provider and requires no API key. Optional online API providers are supported via `libcurl`:
+
+| Provider | API key environment variable | Default model | Notes |
+|---|---|---|---|
+| `ollama` *(default)* | *(none)* | *(benchmark / Settings)* | Local server; honors `OLLAMA_HOST` |
+| `gemini` | `GEMINI_API_KEY` | `gemini-4-hydrogen` | Optional online provider |
+| `openai` | `OPENAI_API_KEY` | `gpt-4o-mini` | OpenAI or OpenAI-compatible endpoint |
+| `anthropic` | `ANTHROPIC_API_KEY` | `claude-sonnet-4-5` | Optional online provider |
+
+- `AGEMIR_API_KEY` can also supply a key for the active provider.
+- Keys saved from the app are stored in a mode-`0600` sibling `credentials.txt` file next to `config.txt`.
+- Set `AGEMIR_CREDENTIALS_FILE` to override the `credentials.txt` path (alongside `AGEMIR_RESOURCE_DIR` and `AGEMIR_CONFIG_FILE`).
+- Local tasks default to a **16 KB** file budget (`LOCAL_MAX_FILE_BYTES`); online providers use a **64 KB** file budget (`ONLINE_MAX_FILE_BYTES`).
+
 ## 🎨 Graphical projects
 
 - `resources/UI_templates_Agents` holds **design guidelines**: navbar, login menu, hamburger menu, cards grid (add your own). A task with `UI:` receives them as a guide.
@@ -160,22 +177,28 @@ On Windows, Agemir checks the standard per-user Ollama directory when the curren
 
 ## 💻 Terminal access
 
-See [`Documentation/terminal_access.md`](Documentation/terminal_access.md).
-
-**Short version:** use `RUN` tasks and **do not store sudo passwords**.
+Use `RUN` tasks for shell steps and **do not store sudo passwords** (there is no standalone `terminal_access.md` document in this checkout).
 
 ## 🗂️ Project structure
 
 ```text
-├── Agemir.c                      menu, settings, benchmark, startup checks
+├── Agemir.c                      CLI menu, settings, benchmark, startup checks
+├── agemir_api.c / agemir_api.h   shared C core ABI for CLI and GTK4 UI
+├── meson.build                   Meson build (GTK4 UI, agemir-cli, tests)
+├── Makefile                      C-only Make fallback (BUILD_DIR ?= build-make)
 ├── projectLibraries/
 │   ├── utils.h                   OS macros, input, files, config, language loader
+│   ├── env_probe.h               Layer 0 environment probe
+│   ├── provider.h                local/online provider layer, credentials, redaction
+│   ├── planner_schemas.h         Stages 1–3 JSON Schemas, validation, repair
 │   ├── models.h                  model catalog, speed estimate, RAM fit
 │   ├── project.h                 template parsing, import, task ledger
-│   ├── agent.h                   payload, model runner, verification, orchestrator loop
-│   └── generator.h               project template generator
-├── Documentation/terminal_access.md
-├── readme.txt
+│   ├── agent.h                   payload, project tree, budgets, warm retries, edit mode
+│   └── generator.h               layered project template generator
+├── third_party/cjson/            bundled cJSON parser/serializer
+├── ui/                           GTK4/libadwaita desktop interface (gtkmm4)
+├── tests/                        unit tests, API smokes, and live_ollama_smoke.sh
+├── packaging/                    Linux AppImage, Windows portable, macOS DMG recipes
 └── resources/
     ├── config/config.txt         generated: language, username, benchmark, model, projects
     ├── internet-sources.txt
@@ -187,16 +210,42 @@ See [`Documentation/terminal_access.md`](Documentation/terminal_access.md).
 
 ## 🔨 Build
 
-**Real runs** (calls the model):
+### Prerequisites
+
+Install `libcurl` development files for your platform (plus `gtkmm-4.0` and `libadwaita-1` when building the GTK4 UI with Meson):
+
+- **Fedora:** `libcurl-devel`
+- **MSYS2 UCRT64 (Windows):** `mingw-w64-ucrt-x86_64-curl`
+- **macOS:** `curl` (`libcurl`)
+
+### Meson (GTK4 UI + CLI + tests)
 
 ```bash
-gcc -O3 -DOLLAMA_ENABLED=1 Agemir.c -o agemir
+meson setup build
+meson compile -C build
+meson test -C build --print-errorlogs
+```
+
+### Make (C-only fallback)
+
+Builds `agemir` CLI, `libagemir_core.a`, and API smoke tests into `BUILD_DIR` (defaults to `build-make`):
+
+```bash
+make all test-api
+```
+
+### Direct GCC (legacy single-file CLI)
+
+**Real runs** (calls the provider):
+
+```bash
+gcc -O3 -DOLLAMA_ENABLED=1 -Ithird_party/cjson Agemir.c third_party/cjson/cJSON.c -lcurl -lm -o agemir
 ```
 
 **Simulation only** (no model is called, nothing is verified; the menu shows a *SIMULATION MODE* banner):
 
 ```bash
-gcc -O3 Agemir.c -o agemir
+gcc -O3 -Ithird_party/cjson Agemir.c third_party/cjson/cJSON.c -lcurl -lm -o agemir
 ```
 
 <div align="right">
@@ -220,6 +269,7 @@ gcc -O3 Agemir.c -o agemir
 - [Pausar y reanudar](#-pausar-y-reanudar)
 - [Formato de la plantilla](#-formato-de-la-plantilla)
 - [Modelos](#-modelos)
+- [Proveedores y credenciales](#-proveedores-y-credenciales)
 - [Proyectos gráficos](#-proyectos-gráficos)
 - [Acceso a la terminal](#-acceso-a-la-terminal)
 - [Estructura del proyecto](#-estructura-del-proyecto)
@@ -236,7 +286,7 @@ Los modelos locales necesitan mucha RAM y su contexto se degrada en conversacion
 | Problema | Solución de Agemir |
 |---|---|
 | 🧠 El contexto se degrada en chats largos | Cada tarea se ejecuta en una **sesión nueva y de corta duración** |
-| 💾 Alto uso de RAM | El modelo se **descarga tras cada tarea** (`ollama stop`) |
+| 💾 Alto uso de RAM | El modelo se mantiene caliente entre reintentos (`keep_alive_seconds = 300`) y se **descarga tras cada tarea** mediante `POST /api/chat` con `keep_alive: 0` (`provider_unload_model()`) |
 | 📂 Pérdida de progreso | Todo el estado vive en **archivos de texto** que puedes leer y editar |
 
 ## 🚀 Inicio rápido
@@ -273,8 +323,8 @@ Opción **2** → llena la plantilla → opción **4** para importarla.
 
 Opción **5**. Indica un **nombre**, una **ubicación** y una **descripción** (termina con una línea vacía), y di si el proyecto es **gráfico**.
 
-1. El agente escribe la plantilla.
-2. Agemir la revisa con el **analizador real** (hasta **5 intentos**, devolviendo los errores al modelo).
+1. El agente ejecuta un **pipeline de planificación por capas**: la Capa 0 inspecciona el entorno (`env_probe.h`), las Etapas 1–3 generan JSON estructurado según esquemas JSON (`planner_schemas.h`), la validación determinista en C comprueba y repara cada etapa y la especificación validada se compila a una plantilla de Agemir.
+2. Agemir revisa la plantilla compilada con el **analizador real**.
 3. Se guarda como `<nombre>_gen_template.txt` dentro de la carpeta del proyecto y luego se importa.
 
 > [!TIP]
@@ -284,13 +334,13 @@ El proyecto se registra en `config.txt` como `project:NOMBRE:RUTA`.
 
 ## ⚙️ Cómo funciona cada tarea
 
-1. 📦 **Se construye un paquete de contexto:** contexto del proyecto, estilo, archivos ya creados, el objetivo (goal), los archivos de `READS`, plantillas de interfaz y enlaces de recursos (tareas gráficas), el archivo actual y la tarea en sí.
-2. 🤖 **Se envía a `ollama run`.** La respuesta debe contener **un bloque de código**, que se escribe en `FILE`.
-3. ✅ **`VERIFY`** (si existe) se ejecuta en la carpeta del proyecto. Si falla, el error se devuelve al modelo.
+1. 📦 **Se construye un paquete de contexto:** contexto del proyecto, estilo, árbol del proyecto (`MAX_PROJECT_TREE_BYTES` = 2000), archivos ya creados, el objetivo (goal), los archivos de `READS`, plantillas de interfaz y enlaces de recursos (tareas gráficas), el archivo actual (con límites configurables: 16 KB local / 64 KB en línea), memoria rotativa de reintentos (`MAX_RETRY_HISTORY_BYTES` = 1200) y la tarea en sí.
+2. 🤖 **Se envía al proveedor activo** (`ollama` por defecto o un proveedor API en línea opcional). Las respuestas admiten **modo de edición seguro ante truncamientos** además de un único bloque de código que se escribe en `FILE`.
+3. ✅ **`VERIFY`** (si existe) se ejecuta en la carpeta del proyecto. Si falla, el error se devuelve al modelo en **reintentos cálidos** con memoria rotativa.
 4. 🔁 **Hasta 5 intentos por tarea.** Cada intento se registra en `<proyecto>/logs/<archivo>.attemptN.log`.
 5. 🛑 **Si una tarea falla 5 veces, se detiene toda la ejecución**, porque las tareas siguientes dependen de ella. Su archivo se restaura, el estado se guarda y se te indica dónde están los registros. Corrige el problema y vuelve a ejecutar el agente: **continúa desde esa tarea**.
-6. ⚠️ **Un error grave de Ollama** (por ejemplo, memoria insuficiente) detiene todo de inmediato, con la sugerencia de elegir un modelo más pequeño en Configuración.
-7. 🧹 **El modelo se descarga** con `ollama stop` después de cada tarea para liberar RAM.
+6. ⚠️ **Un error grave del proveedor/Ollama** (por ejemplo, memoria insuficiente) detiene todo de inmediato, con la sugerencia de elegir un modelo más pequeño en Configuración.
+7. 🧹 **En ejecuciones locales con Ollama, el modelo se descarga** una vez al finalizar el bucle de reintentos de cada tarea (y una vez al terminar la generación por capas) mediante HTTP `POST /api/chat` con `keep_alive: 0` (`provider_unload_model()`), manteniéndose caliente entre reintentos (`keep_alive_seconds = 300`).
 
 ## ⏸️ Pausar y reanudar
 
@@ -308,7 +358,7 @@ El proyecto se registra en `config.txt` como `project:NOMBRE:RUTA`.
 | Palabra clave | Significado |
 |---|---|
 | `PROJECT_NAME` / `OBJECTIVE` / `TECH_STACK` / `RULES` | Descripción del proyecto (`OBJECTIVE`, `TECH_STACK` y `RULES` pueden repetirse) |
-| `STYLE: ... END_STYLE` | Fragmentos o un contrato de API que el modelo debe seguir |
+| `STYLE: ... END_STYLE` | Fragmentos o un contrato de API que el modelo debe seguir (hasta `MAX_STYLE_BYTES = 8192`) |
 | `GOAL:` | Agrupa tareas relacionadas |
 | `TASK:` | Un trabajo pequeño |
 | `FILE:` | Archivo que escribe la tarea (ruta relativa) |
@@ -342,6 +392,22 @@ En Windows, Agemir busca Ollama en la carpeta estándar del usuario si la sesió
 > [!TIP]
 > La ventana de contexto predeterminada de Ollama es pequeña. Si las tareas largas se ven cortadas, auméntala con `OLLAMA_CONTEXT_LENGTH` o `num_ctx`.
 
+## 🔌 Proveedores y credenciales
+
+Agemir funciona **sin conexión por defecto** con `ollama` local (no requiere clave API). También admite proveedores API en línea opcionales mediante `libcurl`:
+
+| Proveedor | Variable de entorno | Modelo por defecto | Notas |
+|---|---|---|---|
+| `ollama` *(por defecto)* | *(ninguna)* | *(benchmark / Configuración)* | Servidor local; respeta `OLLAMA_HOST` |
+| `gemini` | `GEMINI_API_KEY` | `gemini-4-hydrogen` | Proveedor en línea opcional |
+| `openai` | `OPENAI_API_KEY` | `gpt-4o-mini` | OpenAI o endpoint compatible con OpenAI |
+| `anthropic` | `ANTHROPIC_API_KEY` | `claude-sonnet-4-5` | Proveedor en línea opcional |
+
+- `AGEMIR_API_KEY` también puede suministrar la clave del proveedor activo.
+- Las claves guardadas desde la aplicación se almacenan en un archivo hermano `credentials.txt` con permisos `0600` junto a `config.txt`.
+- Usa `AGEMIR_CREDENTIALS_FILE` para cambiar la ruta de `credentials.txt` (junto a `AGEMIR_RESOURCE_DIR` y `AGEMIR_CONFIG_FILE`).
+- Las tareas locales usan un presupuesto de **16 KB** por archivo (`LOCAL_MAX_FILE_BYTES`); los proveedores en línea usan **64 KB** (`ONLINE_MAX_FILE_BYTES`).
+
 ## 🎨 Proyectos gráficos
 
 - `resources/UI_templates_Agents` contiene **guías de diseño**: barra de navegación, menú de inicio de sesión, menú hamburguesa y cuadrícula de tarjetas (puedes agregar las tuyas). Una tarea con `UI:` las recibe como guía.
@@ -349,22 +415,28 @@ En Windows, Agemir busca Ollama en la carpeta estándar del usuario si la sesió
 
 ## 💻 Acceso a la terminal
 
-Consulta [`Documentation/terminal_access.md`](Documentation/terminal_access.md).
-
-**Versión corta:** usa tareas `RUN` y **no guardes contraseñas de sudo**.
+Usa tareas `RUN` para comandos de shell y **no guardes contraseñas de sudo** (no hay un archivo `terminal_access.md` independiente en este repositorio).
 
 ## 🗂️ Estructura del proyecto
 
 ```text
-├── Agemir.c                      menú, configuración, benchmark, verificaciones de inicio
+├── Agemir.c                      menú CLI, configuración, benchmark, verificaciones de inicio
+├── agemir_api.c / agemir_api.h   ABI C compartida para la CLI y la interfaz GTK4
+├── meson.build                   compilación con Meson (UI GTK4, agemir-cli, pruebas)
+├── Makefile                      respaldo Make solo en C (BUILD_DIR ?= build-make)
 ├── projectLibraries/
 │   ├── utils.h                   macros de SO, entrada, archivos, config, cargador de idiomas
+│   ├── env_probe.h               sonda de entorno de la Capa 0
+│   ├── provider.h                capa de proveedores local/en línea, credenciales, ocultación
+│   ├── planner_schemas.h         esquemas JSON de las Etapas 1–3, validación, reparación
 │   ├── models.h                  catálogo de modelos, estimación de velocidad, ajuste de RAM
 │   ├── project.h                 análisis de plantillas, importación, registro de tareas
-│   ├── agent.h                   payload, ejecutor del modelo, verificación, bucle orquestador
-│   └── generator.h               generador de plantillas de proyecto
-├── Documentation/terminal_access.md
-├── readme.txt
+│   ├── agent.h                   payload, árbol, límites, reintentos cálidos, modo edición
+│   └── generator.h               generador por capas de plantillas de proyecto
+├── third_party/cjson/            parser/serializador cJSON incluido
+├── ui/                           interfaz gráfica GTK4/libadwaita (gtkmm4)
+├── tests/                        pruebas unitarias, pruebas rápidas de API y live_ollama_smoke.sh
+├── packaging/                    recetas AppImage (Linux), portable (Windows) y DMG (macOS)
 └── resources/
     ├── config/config.txt         generado: idioma, usuario, benchmark, modelo, proyectos
     ├── internet-sources.txt
@@ -376,16 +448,42 @@ Consulta [`Documentation/terminal_access.md`](Documentation/terminal_access.md).
 
 ## 🔨 Compilación
 
-**Ejecuciones reales** (llama al modelo):
+### Requisitos previos
+
+Instala los archivos de desarrollo de `libcurl` para tu plataforma (además de `gtkmm-4.0` y `libadwaita-1` para compilar la interfaz GTK4 con Meson):
+
+- **Fedora:** `libcurl-devel`
+- **MSYS2 UCRT64 (Windows):** `mingw-w64-ucrt-x86_64-curl`
+- **macOS:** `curl` (`libcurl`)
+
+### Meson (UI GTK4 + CLI + pruebas)
 
 ```bash
-gcc -O3 -DOLLAMA_ENABLED=1 Agemir.c -o agemir
+meson setup build
+meson compile -C build
+meson test -C build --print-errorlogs
+```
+
+### Make (respaldo solo en C)
+
+Compila la CLI `agemir`, `libagemir_core.a` y las pruebas de humo de la API en `BUILD_DIR` (por defecto `build-make`):
+
+```bash
+make all test-api
+```
+
+### GCC directo (CLI heredada de un solo archivo)
+
+**Ejecuciones reales** (llama al proveedor):
+
+```bash
+gcc -O3 -DOLLAMA_ENABLED=1 -Ithird_party/cjson Agemir.c third_party/cjson/cJSON.c -lcurl -lm -o agemir
 ```
 
 **Solo simulación** (no se llama a ningún modelo ni se verifica nada; el menú muestra un aviso de *MODO SIMULACIÓN*):
 
 ```bash
-gcc -O3 Agemir.c -o agemir
+gcc -O3 -Ithird_party/cjson Agemir.c third_party/cjson/cJSON.c -lcurl -lm -o agemir
 ```
 
 <div align="right">
