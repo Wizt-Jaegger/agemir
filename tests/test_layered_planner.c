@@ -1,8 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
 
+#include "../projectLibraries/generator.h"
 #include "../projectLibraries/planner_schemas.h"
 #include "../projectLibraries/project.h"
 
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -494,11 +496,543 @@ static void test_compile_template_round_trips_parse_template(void) {
     teardown_resource_fixture(res_dir, saved_env, had_env);
 }
 
+static int remove_tree(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return 0;
+    if (!S_ISDIR(st.st_mode)) {
+        return unlink(path);
+    }
+    DIR *dir = opendir(path);
+    if (!dir) return -1;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+        char child[1024];
+        int n = snprintf(child, sizeof(child), "%s/%s", path, entry->d_name);
+        CHECK(n > 0 && (size_t)n < sizeof(child));
+        CHECK(remove_tree(child) == 0);
+    }
+    closedir(dir);
+    return rmdir(path);
+}
+
+static char *read_file_all(const char *path) {
+    FILE *f = fopen(path, "rb");
+    CHECK(f != NULL);
+    CHECK(fseek(f, 0, SEEK_END) == 0);
+    long sz = ftell(f);
+    CHECK(sz >= 0);
+    CHECK(fseek(f, 0, SEEK_SET) == 0);
+    char *buf = malloc((size_t)sz + 1u);
+    CHECK(buf != NULL);
+    if (sz > 0) {
+        CHECK(fread(buf, 1, (size_t)sz, f) == (size_t)sz);
+    }
+    buf[sz] = '\0';
+    CHECK(fclose(f) == 0);
+    return buf;
+}
+
+static char *wrap_provider_response(ProviderKind kind, const char *text) {
+    cJSON *root = cJSON_CreateObject();
+    CHECK(root != NULL);
+    if (kind == PROVIDER_OLLAMA) {
+        cJSON *msg = cJSON_AddObjectToObject(root, "message");
+        CHECK(msg != NULL);
+        cJSON_AddStringToObject(msg, "role", "assistant");
+        cJSON_AddStringToObject(msg, "content", text);
+        cJSON_AddBoolToObject(root, "done", 1);
+    } else if (kind == PROVIDER_GEMINI) {
+        cJSON *steps = cJSON_AddArrayToObject(root, "steps");
+        cJSON *step = cJSON_CreateObject();
+        cJSON *content = cJSON_AddArrayToObject(step, "content");
+        cJSON *part = cJSON_CreateObject();
+        CHECK(steps && step && content && part);
+        cJSON_AddStringToObject(step, "type", "model_output");
+        cJSON_AddStringToObject(part, "type", "text");
+        cJSON_AddStringToObject(part, "text", text);
+        cJSON_AddItemToArray(content, part);
+        cJSON_AddItemToArray(steps, step);
+    } else {
+        cJSON_Delete(root);
+        CHECK(0 && "unsupported mock provider kind");
+    }
+    char *out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    CHECK(out != NULL);
+    return out;
+}
+
+#define MAX_MOCK_CALLS 16
+
+typedef struct MockPlannerCtx {
+    ProviderKind kind;
+    const char *replies[MAX_MOCK_CALLS];
+    int reply_count;
+    int next_reply;
+    int unload_count;
+    int call_count;
+    char *prompts[MAX_MOCK_CALLS];
+    cJSON *schemas[MAX_MOCK_CALLS];
+    char *keep_alives[MAX_MOCK_CALLS];
+} MockPlannerCtx;
+
+static void mock_ctx_free(MockPlannerCtx *ctx) {
+    for (int i = 0; i < MAX_MOCK_CALLS; i++) {
+        free(ctx->prompts[i]);
+        ctx->prompts[i] = NULL;
+        cJSON_Delete(ctx->schemas[i]);
+        ctx->schemas[i] = NULL;
+        free(ctx->keep_alives[i]);
+        ctx->keep_alives[i] = NULL;
+    }
+}
+
+static int mock_planner_transport(const char *method,
+                                  const char *url,
+                                  const char *const *headers,
+                                  size_t header_count,
+                                  const char *body,
+                                  long timeout_seconds,
+                                  long *out_http_status,
+                                  char **out_body,
+                                  char *out_error,
+                                  size_t error_size,
+                                  void *user_ctx) {
+    (void)method;
+    (void)url;
+    (void)headers;
+    (void)header_count;
+    (void)timeout_seconds;
+    (void)out_error;
+    (void)error_size;
+
+    MockPlannerCtx *ctx = (MockPlannerCtx *)user_ctx;
+    CHECK(ctx != NULL && body != NULL);
+
+    cJSON *req = cJSON_Parse(body);
+    CHECK(req != NULL);
+
+    const cJSON *messages = cJSON_GetObjectItemCaseSensitive(req, "messages");
+    const cJSON *keep_alive = cJSON_GetObjectItemCaseSensitive(req, "keep_alive");
+    if (ctx->kind == PROVIDER_OLLAMA &&
+        cJSON_IsArray(messages) && cJSON_GetArraySize(messages) == 0 &&
+        cJSON_IsNumber(keep_alive) && keep_alive->valueint == 0) {
+        ctx->unload_count++;
+        cJSON_Delete(req);
+        *out_http_status = 200;
+        *out_body = strdup("{\"done\":true}");
+        CHECK(*out_body != NULL);
+        return 0;
+    }
+
+    CHECK(ctx->call_count < MAX_MOCK_CALLS);
+    int idx = ctx->call_count++;
+
+    /* Capture user prompt */
+    const char *user_prompt = "";
+    if (ctx->kind == PROVIDER_GEMINI) {
+        const cJSON *input = cJSON_GetObjectItemCaseSensitive(req, "input");
+        if (cJSON_IsString(input) && input->valuestring) {
+            user_prompt = input->valuestring;
+        }
+    } else if (cJSON_IsArray(messages)) {
+        const cJSON *m = NULL;
+        cJSON_ArrayForEach(m, messages) {
+            const cJSON *role = cJSON_GetObjectItemCaseSensitive(m, "role");
+            const cJSON *content = cJSON_GetObjectItemCaseSensitive(m, "content");
+            if (cJSON_IsString(role) && strcmp(role->valuestring, "user") == 0 &&
+                cJSON_IsString(content) && content->valuestring) {
+                user_prompt = content->valuestring;
+            }
+        }
+    }
+    ctx->prompts[idx] = strdup(user_prompt);
+    CHECK(ctx->prompts[idx] != NULL);
+
+    /* Capture structured output schema */
+    const cJSON *schema = NULL;
+    if (ctx->kind == PROVIDER_OLLAMA) {
+        schema = cJSON_GetObjectItemCaseSensitive(req, "format");
+    } else if (ctx->kind == PROVIDER_GEMINI) {
+        const cJSON *rf = cJSON_GetObjectItemCaseSensitive(req, "response_format");
+        if (rf) schema = cJSON_GetObjectItemCaseSensitive(rf, "schema");
+    }
+    if (schema) {
+        ctx->schemas[idx] = cJSON_Duplicate(schema, 1);
+    }
+
+    if (keep_alive) {
+        ctx->keep_alives[idx] = cJSON_PrintUnformatted(keep_alive);
+    }
+
+    cJSON_Delete(req);
+
+    CHECK(ctx->next_reply < ctx->reply_count);
+    const char *reply = ctx->replies[ctx->next_reply++];
+    *out_http_status = 200;
+    *out_body = wrap_provider_response(ctx->kind, reply);
+    return 0;
+}
+
+static int schema_matches(const cJSON *actual, const char *expected_json) {
+    if (!actual || !expected_json) return 0;
+    cJSON *expected = cJSON_Parse(expected_json);
+    CHECK(expected != NULL);
+    int equal = cJSON_Compare(actual, expected, 1);
+    cJSON_Delete(expected);
+    return equal;
+}
+
+typedef struct PhaseLog {
+    char phases[32][32];
+    int count;
+} PhaseLog;
+
+static void record_phase(const AgentProgress *progress, void *user_ctx) {
+    PhaseLog *log = (PhaseLog *)user_ctx;
+    if (!log || !progress || log->count >= 32) return;
+    snprintf(log->phases[log->count], sizeof(log->phases[0]), "%s", progress->phase);
+    log->count++;
+}
+
+static int phase_log_has(const PhaseLog *log, const char *phase) {
+    for (int i = 0; i < log->count; i++) {
+        if (strcmp(log->phases[i], phase) == 0) return 1;
+    }
+    return 0;
+}
+
+static const char *const GOOD_SPEC_JSON =
+    "{"
+    "\"project_name\":\"demo_app\","
+    "\"objectives\":[\"1. Build greet module\",\"2. Run end-to-end check\"],"
+    "\"tech_stack\":[\"C11\"],"
+    "\"rules\":[\"Keep it minimal\"],"
+    "\"is_graphical\":false"
+    "}";
+
+static const char *const GOOD_ARCH_JSON =
+    "{"
+    "\"files\":["
+    "{\"path\":\"src/a.h\",\"responsibility\":\"declare greet\"},"
+    "{\"path\":\"src/a.c\",\"responsibility\":\"implement greet\"}"
+    "],"
+    "\"style_contract\":\"Use C11 headers and small functions.\\nEntry: src/a.c\""
+    "}";
+
+static const char *const GOOD_TASKS_JSON =
+    "{"
+    "\"goals\":["
+    "{\"name\":\"Core\",\"tasks\":["
+    "{\"description\":\"Create header a.h\",\"kind\":\"file\",\"file\":\"src/a.h\","
+    "\"reads\":[],\"verify\":\"test -f src/a.h\",\"run\":\"\",\"ui\":[]},"
+    "{\"description\":\"Create source a.c\",\"kind\":\"file\",\"file\":\"src/a.c\","
+    "\"reads\":[\"src/a.h\"],\"verify\":\"test -f src/a.c\",\"run\":\"\",\"ui\":[]}"
+    "]},"
+    "{\"name\":\"Verify\",\"tasks\":["
+    "{\"description\":\"Run final check\",\"kind\":\"run\",\"file\":\"\","
+    "\"reads\":[],\"verify\":\"\",\"run\":\"echo ok\",\"ui\":[]}"
+    "]}"
+    "]"
+    "}";
+
+static void test_planner_full_pipeline_happy_path(void) {
+    char res_tmpl[] = "/tmp/agemir-gen-res-XXXXXX";
+    char proj_tmpl[] = "/tmp/agemir-gen-proj-XXXXXX";
+    char saved_env[512];
+    int had_env = 0;
+    char *res_dir = setup_resource_fixture(res_tmpl, saved_env, sizeof(saved_env), &had_env);
+    char *proj_dir = make_temp_dir(proj_tmpl);
+
+    MockPlannerCtx mock;
+    memset(&mock, 0, sizeof(mock));
+    mock.kind = PROVIDER_OLLAMA;
+    mock.replies[0] = GOOD_SPEC_JSON;
+    mock.replies[1] = GOOD_ARCH_JSON;
+    mock.replies[2] = GOOD_TASKS_JSON;
+    mock.reply_count = 3;
+
+    PhaseLog log;
+    memset(&log, 0, sizeof(log));
+    agent_progress_listener = record_phase;
+    agent_progress_context = &log;
+    provider_set_transport_hook(mock_planner_transport, &mock);
+
+    ProviderConfig cfg;
+    provider_config_init(&cfg, PROVIDER_OLLAMA);
+    snprintf(cfg.model, sizeof(cfg.model), "%s", "test-planner");
+
+    int ok = generate_project_with_provider(&cfg, "demo_app", proj_dir,
+                                            "Build a tiny greeting library.", 0);
+
+    provider_set_transport_hook(NULL, NULL);
+    agent_progress_listener = NULL;
+    agent_progress_context = NULL;
+
+    CHECK(ok == 1);
+    CHECK(mock.call_count == 3);
+    CHECK(mock.unload_count == 1);
+    CHECK(schema_matches(mock.schemas[0], AGEMIR_SPEC_SCHEMA));
+    CHECK(schema_matches(mock.schemas[1], AGEMIR_ARCHITECTURE_SCHEMA));
+    CHECK(schema_matches(mock.schemas[2], AGEMIR_TASKS_SCHEMA));
+
+    /* Stage 3 prompt includes env_probe_format_prompt() output */
+    EnvProbeInfo env;
+    env_probe_collect(&env);
+    char env_block[1024];
+    CHECK(env_probe_format_prompt(&env, env_block, sizeof(env_block)) > 0);
+    CHECK(strstr(mock.prompts[2], env_block) != NULL);
+
+    /* Generated template and tasks ledger exist */
+    char tpl_path[640], tasks_path[640];
+    snprintf(tpl_path, sizeof(tpl_path), "%s/demo_app_gen_template.txt", proj_dir);
+    snprintf(tasks_path, sizeof(tasks_path), "%s/tasks.txt", proj_dir);
+    CHECK(file_exists(tpl_path));
+    CHECK(file_exists(tasks_path));
+
+    /* Config registers the generated project */
+    char reg_name[64] = "", reg_path[512] = "";
+    CHECK(config_project_at(1, reg_name, sizeof(reg_name), reg_path, sizeof(reg_path)) == 1);
+    CHECK(strcmp(reg_name, "demo_app") == 0);
+
+    /* Granular phases emitted */
+    CHECK(phase_log_has(&log, "preparing"));
+    CHECK(phase_log_has(&log, "planning_spec"));
+    CHECK(phase_log_has(&log, "planning_architecture"));
+    CHECK(phase_log_has(&log, "planning_tasks"));
+    CHECK(phase_log_has(&log, "validating"));
+    CHECK(phase_log_has(&log, "completed"));
+
+    mock_ctx_free(&mock);
+    CHECK(remove_tree(proj_dir) == 0);
+    if (had_env) {
+        CHECK(setenv("AGEMIR_RESOURCE_DIR", saved_env, 1) == 0);
+    } else {
+        CHECK(unsetenv("AGEMIR_RESOURCE_DIR") == 0);
+    }
+    CHECK(remove_tree(res_dir) == 0);
+}
+
+static void test_planner_repairs_stage1_and_stage2_with_own_schemas(void) {
+    char res_tmpl[] = "/tmp/agemir-gen-s12-res-XXXXXX";
+    char proj_tmpl[] = "/tmp/agemir-gen-s12-proj-XXXXXX";
+    char saved_env[512];
+    int had_env = 0;
+    char *res_dir = setup_resource_fixture(res_tmpl, saved_env, sizeof(saved_env), &had_env);
+    char *proj_dir = make_temp_dir(proj_tmpl);
+
+    const char *bad_spec =
+        "{"
+        "\"project_name\":\"demo_app\","
+        "\"objectives\":[],"
+        "\"tech_stack\":[\"C11\"],"
+        "\"rules\":[],"
+        "\"is_graphical\":false"
+        "}";
+    const char *bad_arch =
+        "{"
+        "\"files\":[{\"path\":\"../evil.c\",\"responsibility\":\"bad escape\"}],"
+        "\"style_contract\":\"Use C11.\""
+        "}";
+
+    MockPlannerCtx mock;
+    memset(&mock, 0, sizeof(mock));
+    mock.kind = PROVIDER_OLLAMA;
+    mock.replies[0] = bad_spec;
+    mock.replies[1] = GOOD_SPEC_JSON;
+    mock.replies[2] = bad_arch;
+    mock.replies[3] = GOOD_ARCH_JSON;
+    mock.replies[4] = GOOD_TASKS_JSON;
+    mock.reply_count = 5;
+
+    PhaseLog log;
+    memset(&log, 0, sizeof(log));
+    agent_progress_listener = record_phase;
+    agent_progress_context = &log;
+    provider_set_transport_hook(mock_planner_transport, &mock);
+
+    ProviderConfig cfg;
+    provider_config_init(&cfg, PROVIDER_OLLAMA);
+    snprintf(cfg.model, sizeof(cfg.model), "%s", "test-planner");
+
+    int ok = generate_project_with_provider(&cfg, "demo_app", proj_dir,
+                                            "Build a tiny greeting library.", 0);
+
+    provider_set_transport_hook(NULL, NULL);
+    agent_progress_listener = NULL;
+    agent_progress_context = NULL;
+
+    CHECK(ok == 1);
+    CHECK(mock.call_count == 5);
+    CHECK(mock.unload_count == 1);
+
+    /* Stage 1 repair uses AGEMIR_SPEC_SCHEMA (not AGEMIR_TASKS_SCHEMA) */
+    CHECK(schema_matches(mock.schemas[0], AGEMIR_SPEC_SCHEMA));
+    CHECK(schema_matches(mock.schemas[1], AGEMIR_SPEC_SCHEMA));
+    CHECK(!schema_matches(mock.schemas[1], AGEMIR_TASKS_SCHEMA));
+    CHECK(strstr(mock.prompts[1], bad_spec) != NULL);
+    CHECK(strstr(mock.prompts[1], "objectives") != NULL);
+
+    /* Stage 2 repair uses AGEMIR_ARCHITECTURE_SCHEMA */
+    CHECK(schema_matches(mock.schemas[2], AGEMIR_ARCHITECTURE_SCHEMA));
+    CHECK(schema_matches(mock.schemas[3], AGEMIR_ARCHITECTURE_SCHEMA));
+    CHECK(strstr(mock.prompts[3], bad_arch) != NULL);
+    CHECK(strstr(mock.prompts[3], "../evil.c") != NULL);
+
+    /* Stage 3 uses AGEMIR_TASKS_SCHEMA */
+    CHECK(schema_matches(mock.schemas[4], AGEMIR_TASKS_SCHEMA));
+    CHECK(phase_log_has(&log, "repairing"));
+
+    mock_ctx_free(&mock);
+    CHECK(remove_tree(proj_dir) == 0);
+    if (had_env) {
+        CHECK(setenv("AGEMIR_RESOURCE_DIR", saved_env, 1) == 0);
+    } else {
+        CHECK(unsetenv("AGEMIR_RESOURCE_DIR") == 0);
+    }
+    CHECK(remove_tree(res_dir) == 0);
+}
+
+static void test_planner_repairs_stage3_multiple_errors(void) {
+    char res_tmpl[] = "/tmp/agemir-gen-s3-res-XXXXXX";
+    char proj_tmpl[] = "/tmp/agemir-gen-s3-proj-XXXXXX";
+    char saved_env[512];
+    int had_env = 0;
+    char *res_dir = setup_resource_fixture(res_tmpl, saved_env, sizeof(saved_env), &had_env);
+    char *proj_dir = make_temp_dir(proj_tmpl);
+
+    const char *bad_tasks =
+        "{"
+        "\"goals\":["
+        "{\"name\":\"Core\",\"tasks\":["
+        "{\"description\":\"Create header first\",\"kind\":\"file\",\"file\":\"src/a.h\","
+        "\"reads\":[\"src/a.c\"],\"verify\":\"test -f src/a.h\",\"run\":\"\",\"ui\":[]},"
+        "{\"description\":\"Create source second\",\"kind\":\"file\",\"file\":\"src/a.c\","
+        "\"reads\":[],\"verify\":\"test -f src/a.c\",\"run\":\"\",\"ui\":[]}"
+        "]}"
+        "]"
+        "}";
+
+    MockPlannerCtx mock;
+    memset(&mock, 0, sizeof(mock));
+    mock.kind = PROVIDER_OLLAMA;
+    mock.replies[0] = GOOD_SPEC_JSON;
+    mock.replies[1] = GOOD_ARCH_JSON;
+    mock.replies[2] = bad_tasks;
+    mock.replies[3] = GOOD_TASKS_JSON;
+    mock.reply_count = 4;
+
+    provider_set_transport_hook(mock_planner_transport, &mock);
+
+    ProviderConfig cfg;
+    provider_config_init(&cfg, PROVIDER_OLLAMA);
+    snprintf(cfg.model, sizeof(cfg.model), "%s", "test-planner");
+
+    int ok = generate_project_with_provider(&cfg, "demo_app", proj_dir,
+                                            "Build a tiny greeting library.", 0);
+
+    provider_set_transport_hook(NULL, NULL);
+
+    CHECK(ok == 1);
+    CHECK(mock.call_count == 4);
+    CHECK(mock.unload_count == 1);
+    CHECK(schema_matches(mock.schemas[2], AGEMIR_TASKS_SCHEMA));
+    CHECK(schema_matches(mock.schemas[3], AGEMIR_TASKS_SCHEMA));
+    CHECK(strstr(mock.prompts[3], "READS") != NULL);
+    CHECK(strstr(mock.prompts[3], "RUN") != NULL);
+    CHECK(strstr(mock.prompts[3], bad_tasks) != NULL);
+
+    mock_ctx_free(&mock);
+    CHECK(remove_tree(proj_dir) == 0);
+    if (had_env) {
+        CHECK(setenv("AGEMIR_RESOURCE_DIR", saved_env, 1) == 0);
+    } else {
+        CHECK(unsetenv("AGEMIR_RESOURCE_DIR") == 0);
+    }
+    CHECK(remove_tree(res_dir) == 0);
+}
+
+static void test_planner_cross_provider_output_parity(void) {
+    char res_tmpl[] = "/tmp/agemir-gen-par-res-XXXXXX";
+    char proj_a_tmpl[] = "/tmp/agemir-gen-par-a-XXXXXX";
+    char proj_b_tmpl[] = "/tmp/agemir-gen-par-b-XXXXXX";
+    char saved_env[512];
+    int had_env = 0;
+    char *res_dir = setup_resource_fixture(res_tmpl, saved_env, sizeof(saved_env), &had_env);
+    char *proj_a = make_temp_dir(proj_a_tmpl);
+    char *proj_b = make_temp_dir(proj_b_tmpl);
+
+    /* Run via Ollama */
+    MockPlannerCtx mock_ollama;
+    memset(&mock_ollama, 0, sizeof(mock_ollama));
+    mock_ollama.kind = PROVIDER_OLLAMA;
+    mock_ollama.replies[0] = GOOD_SPEC_JSON;
+    mock_ollama.replies[1] = GOOD_ARCH_JSON;
+    mock_ollama.replies[2] = GOOD_TASKS_JSON;
+    mock_ollama.reply_count = 3;
+
+    ProviderConfig ollama_cfg;
+    provider_config_init(&ollama_cfg, PROVIDER_OLLAMA);
+    snprintf(ollama_cfg.model, sizeof(ollama_cfg.model), "%s", "test-planner");
+
+    provider_set_transport_hook(mock_planner_transport, &mock_ollama);
+    CHECK(generate_project_with_provider(&ollama_cfg, "demo_app", proj_a,
+                                         "Build a tiny greeting library.", 0) == 1);
+    provider_set_transport_hook(NULL, NULL);
+    CHECK(mock_ollama.unload_count == 1);
+
+    /* Run via Gemini */
+    MockPlannerCtx mock_gemini;
+    memset(&mock_gemini, 0, sizeof(mock_gemini));
+    mock_gemini.kind = PROVIDER_GEMINI;
+    mock_gemini.replies[0] = GOOD_SPEC_JSON;
+    mock_gemini.replies[1] = GOOD_ARCH_JSON;
+    mock_gemini.replies[2] = GOOD_TASKS_JSON;
+    mock_gemini.reply_count = 3;
+
+    ProviderConfig gemini_cfg;
+    provider_config_init(&gemini_cfg, PROVIDER_GEMINI);
+    snprintf(gemini_cfg.api_key, sizeof(gemini_cfg.api_key), "%s", "test-secret-gemini-key");
+
+    provider_set_transport_hook(mock_planner_transport, &mock_gemini);
+    CHECK(generate_project_with_provider(&gemini_cfg, "demo_app", proj_b,
+                                         "Build a tiny greeting library.", 0) == 1);
+    provider_set_transport_hook(NULL, NULL);
+    CHECK(mock_gemini.unload_count == 0);
+
+    char tpl_a_path[640], tpl_b_path[640];
+    snprintf(tpl_a_path, sizeof(tpl_a_path), "%s/demo_app_gen_template.txt", proj_a);
+    snprintf(tpl_b_path, sizeof(tpl_b_path), "%s/demo_app_gen_template.txt", proj_b);
+    char *tpl_a = read_file_all(tpl_a_path);
+    char *tpl_b = read_file_all(tpl_b_path);
+    CHECK(strcmp(tpl_a, tpl_b) == 0);
+
+    free(tpl_a);
+    free(tpl_b);
+    mock_ctx_free(&mock_ollama);
+    mock_ctx_free(&mock_gemini);
+    CHECK(remove_tree(proj_a) == 0);
+    CHECK(remove_tree(proj_b) == 0);
+    if (had_env) {
+        CHECK(setenv("AGEMIR_RESOURCE_DIR", saved_env, 1) == 0);
+    } else {
+        CHECK(unsetenv("AGEMIR_RESOURCE_DIR") == 0);
+    }
+    CHECK(remove_tree(res_dir) == 0);
+}
+
 int main(void) {
     test_schemas_are_valid_json_with_strict_fields();
     test_validate_collects_all_errors();
     test_parse_stage_jsons_and_style_limit();
     test_compile_template_round_trips_parse_template();
+    test_planner_full_pipeline_happy_path();
+    test_planner_repairs_stage1_and_stage2_with_own_schemas();
+    test_planner_repairs_stage3_multiple_errors();
+    test_planner_cross_provider_output_parity();
     printf("test-layered-planner: OK\n");
     return 0;
 }
