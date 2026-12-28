@@ -63,20 +63,84 @@
 #define UI_TEMPLATES_DIR agemir_resource_path("UI_templates_Agents")
 #define ASSET_SOURCES_PATH agemir_resource_path("internet-sources.txt")
 
-static const char *agemir_resource_path(const char *relative_path) {
+void agemir_resource_path_buf(const char *relative_path, char *out, size_t size) {
+    if (!out || size == 0) return;
     const char *directory = getenv("AGEMIR_RESOURCE_DIR");
     if (!directory || !*directory) directory = "resources";
-    static char path[512];
-    size_t length = strlen(directory);
-    snprintf(path, sizeof(path), "%s%s%s", directory,
-             length && (directory[length - 1] == '/' || directory[length - 1] == '\\') ? "" : "/",
-             relative_path);
+    int written;
+    if (!relative_path || !*relative_path) {
+        written = snprintf(out, size, "%s", directory);
+    } else {
+        size_t length = strlen(directory);
+        const char *sep = (length && (directory[length - 1] == '/' || directory[length - 1] == '\\')) ? "" : "/";
+        written = snprintf(out, size, "%s%s%s", directory, sep, relative_path);
+    }
+    if (written < 0 || (size_t)written >= size) {
+        out[0] = '\0';
+    }
+}
+
+const char *agemir_resource_path(const char *relative_path) {
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_THREADS__)
+    static _Thread_local char ring[4][512];
+    static _Thread_local unsigned int slot = 0;
+#elif defined(_WIN32)
+    static __declspec(thread) char ring[4][512];
+    static __declspec(thread) unsigned int slot = 0;
+#else
+    static char ring[4][512];
+    static unsigned int slot = 0;
+#endif
+    char *path = ring[slot];
+    slot = (slot + 1u) % 4u;
+    agemir_resource_path_buf(relative_path, path, sizeof(ring[0]));
     return path;
 }
 
-static const char *agemir_config_path(void) {
+void agemir_config_path_buf(char *out, size_t size) {
+    if (!out || size == 0) return;
+    const char *path = getenv("AGEMIR_CONFIG_FILE");
+    if (path && *path) {
+        int written = snprintf(out, size, "%s", path);
+        if (written < 0 || (size_t)written >= size) out[0] = '\0';
+        return;
+    }
+    agemir_resource_path_buf("config/config.txt", out, size);
+}
+
+const char *agemir_config_path(void) {
     const char *path = getenv("AGEMIR_CONFIG_FILE");
     return path && *path ? path : agemir_resource_path("config/config.txt");
+}
+
+void agemir_credentials_path_buf(char *out, size_t size) {
+    if (!out || size == 0) return;
+    const char *override = getenv("AGEMIR_CREDENTIALS_FILE");
+    if (override && *override) {
+        int written = snprintf(out, size, "%s", override);
+        if (written < 0 || (size_t)written >= size) out[0] = '\0';
+        return;
+    }
+    char config_path[512];
+    agemir_config_path_buf(config_path, sizeof(config_path));
+    if (!config_path[0]) {
+        out[0] = '\0';
+        return;
+    }
+    const char *last_slash = strrchr(config_path, '/');
+    const char *last_backslash = strrchr(config_path, '\\');
+    const char *sep = last_slash;
+    if (last_backslash && (!sep || last_backslash > sep)) sep = last_backslash;
+    int written;
+    if (!sep) {
+        written = snprintf(out, size, "credentials.txt");
+    } else if (sep == config_path) {
+        written = snprintf(out, size, "%ccredentials.txt", *sep);
+    } else {
+        size_t dir_len = (size_t)(sep - config_path);
+        written = snprintf(out, size, "%.*s%ccredentials.txt", (int)dir_len, config_path, *sep);
+    }
+    if (written < 0 || (size_t)written >= size) out[0] = '\0';
 }
 #define MAX_FILE_BYTES (64L * 1024 * 1024)
 #define UI_STRING_COUNT 64

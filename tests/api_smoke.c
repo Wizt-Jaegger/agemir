@@ -6,6 +6,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+extern const char *agemir_resource_path(const char *relative_path);
+extern void agemir_credentials_path_buf(char *out, size_t size);
+
 static void write_state(const char *directory) {
     char path[256];
     snprintf(path, sizeof(path), "%s/progress_state.txt", directory);
@@ -19,6 +22,56 @@ static void write_state(const char *directory) {
     fclose(file);
 }
 
+static void restore_env(const char *name, const char *saved) {
+    if (saved) {
+        assert(setenv(name, saved, 1) == 0);
+    } else {
+        assert(unsetenv(name) == 0);
+    }
+}
+
+static void test_resource_path_no_aliasing(void) {
+    char joined[1200];
+    int written = snprintf(joined, sizeof(joined), "%s|%s",
+                           agemir_resource_path("a.txt"),
+                           agemir_resource_path("b.txt"));
+    assert(written > 0 && (size_t)written < sizeof(joined));
+    char *sep = strchr(joined, '|');
+    assert(sep);
+    *sep = '\0';
+    const char *first = joined;
+    const char *second = sep + 1;
+    assert(strcmp(first, second) != 0);
+    assert(strstr(first, "a.txt") != NULL);
+    assert(strstr(second, "b.txt") != NULL);
+
+    const char *orig_cfg = getenv("AGEMIR_CONFIG_FILE");
+    char *saved_cfg = orig_cfg ? strdup(orig_cfg) : NULL;
+    const char *orig_creds = getenv("AGEMIR_CREDENTIALS_FILE");
+    char *saved_creds = orig_creds ? strdup(orig_creds) : NULL;
+    assert(!orig_cfg || saved_cfg);
+    assert(!orig_creds || saved_creds);
+
+    char creds[512];
+    assert(unsetenv("AGEMIR_CREDENTIALS_FILE") == 0);
+    assert(setenv("AGEMIR_CONFIG_FILE", "/tmp/x/config.txt", 1) == 0);
+    agemir_credentials_path_buf(creds, sizeof(creds));
+    assert(strcmp(creds, "/tmp/x/credentials.txt") == 0);
+
+    assert(setenv("AGEMIR_CONFIG_FILE", "config.txt", 1) == 0);
+    agemir_credentials_path_buf(creds, sizeof(creds));
+    assert(strcmp(creds, "credentials.txt") == 0);
+
+    assert(setenv("AGEMIR_CREDENTIALS_FILE", "/tmp/y/creds.txt", 1) == 0);
+    agemir_credentials_path_buf(creds, sizeof(creds));
+    assert(strcmp(creds, "/tmp/y/creds.txt") == 0);
+
+    restore_env("AGEMIR_CONFIG_FILE", saved_cfg);
+    restore_env("AGEMIR_CREDENTIALS_FILE", saved_creds);
+    free(saved_cfg);
+    free(saved_creds);
+}
+
 int main(void) {
     assert(system("mkdir -p api-smoke-resources/languages") == 0);
     FILE *language_file = fopen("api-smoke-resources/languages/English.txt", "w");
@@ -26,6 +79,7 @@ int main(void) {
     fputs("API smoke language\n", language_file);
     fclose(language_file);
     assert(setenv("AGEMIR_RESOURCE_DIR", "api-smoke-resources", 1) == 0);
+    test_resource_path_no_aliasing();
     AgemirRuntime *runtime = agemir_runtime_create();
     assert(runtime);
 
