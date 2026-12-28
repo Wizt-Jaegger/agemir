@@ -121,33 +121,7 @@ int write_generator_payload(const char* payload_path, const char* name, const ch
 
 // These checks apply to generated templates. Imported templates keep their existing format.
 int validate_generated_plan(const Project* project, char* error, size_t error_size) {
-    if (!project->style || !project->style[0] || strlen(project->style) > MAX_INCLUDED_BYTES) {
-        snprintf(error, error_size, "STYLE must contain a shared contract within %d bytes", MAX_INCLUDED_BYTES);
-        return 0;
-    }
-    for (int i = 0; i < project->task_count; i++) {
-        const Task* task = &project->tasks[i];
-        if (!task->goal[0] || !task->description[0] || strlen(task->description) > 300) {
-            snprintf(error, error_size, "task %d needs a GOAL and a description of 1 to 300 bytes", i + 1);
-            return 0;
-        }
-        char list[sizeof(task->reads)];
-        snprintf(list, sizeof(list), "%s", task->reads);
-        for (char* path = strtok(list, ","); path; path = strtok(NULL, ",")) {
-            path = trim(path);
-            int previous = 0;
-            while (previous < i && strcmp(project->tasks[previous].file, path) != 0) previous++;
-            if (previous == i) {
-                snprintf(error, error_size, "task %d: READS must name FILE outputs from earlier tasks", i + 1);
-                return 0;
-            }
-        }
-    }
-    if (!project->tasks[project->task_count - 1].is_command) {
-        snprintf(error, error_size, "end with a RUN task that checks the integrated project");
-        return 0;
-    }
-    return 1;
+    return validate_generated_plan_collect_errors(project, error, error_size);
 }
 
 // Asks the model to write the template, validates it, and creates the project from it.

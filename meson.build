@@ -71,3 +71,10 @@ test_provider_sim = executable('test-provider-sim',
   dependencies: [cjson_dep, curl_dep],
   include_directories: include_directories('.'))
 test('test-provider-sim', test_provider_sim)
+
+test_layered_planner = executable('test-layered-planner',
+  'tests/test_layered_planner.c',
+  c_args: ['-DOLLAMA_ENABLED=0'],
+  dependencies: [cjson_dep],
+  include_directories: include_directories('.'))
+test('test-layered-planner', test_layered_planner)

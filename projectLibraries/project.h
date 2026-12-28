@@ -2,8 +2,25 @@
 #define PROJECT_H
 
 #include "utils.h"
+#include "cJSON.h"
+#include <stdarg.h>
 
 #define MAX_TASKS 256
+#define MAX_STYLE_BYTES 8192
+#define MAX_PLANNED_FILES 128
+
+typedef struct PlannedFile {
+    char path[256];
+    char responsibility[256];
+} PlannedFile;
+
+typedef struct ProjectSpec {
+    char project_name[64];
+    char objective[1024];
+    char tech_stack[512];
+    char rules[1024];
+    int is_graphical;
+} ProjectSpec;
 
 // A task either writes one FILE with the model, or runs one shell command (RUN).
 // Command tasks have an empty file and keep their command in "verify".
@@ -471,6 +488,864 @@ void ledger_write_built_summary(FILE* out, const char* ledger_path, const char* 
     }
     fclose(f);
     if (!any) fprintf(out, "(none of this task's dependencies are marked complete)\n");
+}
+
+// ==========================================
+//      Layered Planner JSON Parsing,
+//      Multi-Error Validator & Compiler
+// ==========================================
+static void planner_append_error(char* buf, size_t buf_size, const char* fmt, ...) {
+    if (!buf || buf_size == 0) return;
+
+    size_t len = strlen(buf);
+    if (len >= buf_size - 1) return;
+
+    if (len > 0) {
+        buf[len++] = '\n';
+        buf[len] = '\0';
+        if (len >= buf_size - 1) return;
+    }
+
+    va_list args;
+    va_start(args, fmt);
+    int written = vsnprintf(buf + len, buf_size - len, fmt, args);
+    va_end(args);
+
+    if (written < 0) {
+        buf[len] = '\0';
+    }
+}
+
+static void planner_sanitize_single_line(char* text) {
+    for (char* c = text; *c; c++) {
+        if (*c == '\r' || *c == '\n' || *c == '\t') *c = ' ';
+    }
+}
+
+static int planner_copy_sanitized_line(const char* src, char* out, size_t out_size,
+                                       int trim_ends) {
+    if (!src || !out || out_size == 0) return 0;
+
+    size_t start = 0;
+    size_t end = strlen(src);
+    if (trim_ends) {
+        while (start < end && isspace((unsigned char)src[start])) start++;
+        while (end > start && isspace((unsigned char)src[end - 1])) end--;
+    }
+
+    size_t len = end - start;
+    if (len >= out_size) return 0;
+
+    for (size_t i = 0; i < len; i++) {
+        char ch = src[start + i];
+        out[i] = (ch == '\r' || ch == '\n' || ch == '\t') ? ' ' : ch;
+    }
+    out[len] = '\0';
+    return 1;
+}
+
+static int planner_join_json_lines(const cJSON* arr, char* out, size_t out_size,
+                                   int required, const char* field_name,
+                                   char* err, size_t err_size) {
+    if (!out || out_size == 0) return 0;
+    out[0] = '\0';
+
+    if (!cJSON_IsArray(arr)) {
+        planner_append_error(err, err_size, "%s must be an array of strings", field_name);
+        return 0;
+    }
+
+    size_t pos = 0;
+    const cJSON* item = NULL;
+    cJSON_ArrayForEach(item, arr) {
+        if (!cJSON_IsString(item) || !item->valuestring) {
+            planner_append_error(err, err_size, "%s must contain only strings", field_name);
+            return 0;
+        }
+
+        const char* raw = item->valuestring;
+        size_t start = 0;
+        size_t end = strlen(raw);
+        while (start < end && isspace((unsigned char)raw[start])) start++;
+        while (end > start && isspace((unsigned char)raw[end - 1])) end--;
+        size_t len = end - start;
+        if (len == 0) continue;
+
+        size_t needed = (pos > 0 ? 1u : 0u) + len;
+        if (pos + needed >= out_size) {
+            planner_append_error(err, err_size, "%s exceeds %zu bytes",
+                                 field_name, out_size - 1);
+            return 0;
+        }
+
+        if (pos > 0) out[pos++] = '\n';
+        for (size_t i = 0; i < len; i++) {
+            char ch = raw[start + i];
+            out[pos++] = (ch == '\r' || ch == '\n' || ch == '\t') ? ' ' : ch;
+        }
+        out[pos] = '\0';
+    }
+
+    if (required && pos == 0) {
+        planner_append_error(err, err_size, "%s must not be empty", field_name);
+        return 0;
+    }
+    return 1;
+}
+
+static int planner_join_json_csv(const cJSON* arr, char* out, size_t out_size,
+                                 const char* field_name, int task_num,
+                                 char* err, size_t err_size) {
+    if (!out || out_size == 0) return 0;
+    out[0] = '\0';
+
+    if (!cJSON_IsArray(arr)) {
+        planner_append_error(err, err_size, "task %d: %s must be an array of strings",
+                             task_num, field_name);
+        return 0;
+    }
+
+    size_t pos = 0;
+    int ok = 1;
+    const cJSON* item = NULL;
+    cJSON_ArrayForEach(item, arr) {
+        if (!cJSON_IsString(item) || !item->valuestring) {
+            planner_append_error(err, err_size, "task %d: %s must contain only strings",
+                                 task_num, field_name);
+            ok = 0;
+            continue;
+        }
+
+        const char* raw = item->valuestring;
+        size_t start = 0;
+        size_t end = strlen(raw);
+        while (start < end && isspace((unsigned char)raw[start])) start++;
+        while (end > start && isspace((unsigned char)raw[end - 1])) end--;
+        size_t len = end - start;
+        if (len == 0) continue;
+
+        int item_bad = 0;
+        for (size_t i = 0; i < len; i++) {
+            char ch = raw[start + i];
+            if (ch == ',' || ch == '\r' || ch == '\n' || ch == '\t') {
+                planner_append_error(err, err_size,
+                                     "task %d: %s entries must not contain commas or control characters",
+                                     task_num, field_name);
+                ok = 0;
+                item_bad = 1;
+                break;
+            }
+        }
+        if (item_bad) continue;
+
+        size_t needed = (pos > 0 ? 1u : 0u) + len;
+        if (pos + needed >= out_size) {
+            planner_append_error(err, err_size, "task %d: %s exceeds %zu bytes",
+                                 task_num, field_name, out_size - 1);
+            return 0;
+        }
+
+        if (pos > 0) out[pos++] = ',';
+        memcpy(out + pos, raw + start, len);
+        pos += len;
+        out[pos] = '\0';
+    }
+    return ok;
+}
+
+static int planner_buf_append(char** buf, size_t* len, size_t* cap,
+                              const char* text, size_t text_len) {
+    if (*len + text_len + 1 > *cap) {
+        size_t new_cap = *cap > 0 ? *cap : 512;
+        while (new_cap < *len + text_len + 1) {
+            if (new_cap > ((size_t)-1) / 2) return 0;
+            new_cap *= 2;
+        }
+        char* grown = realloc(*buf, new_cap);
+        if (!grown) return 0;
+        *buf = grown;
+        *cap = new_cap;
+    }
+    if (text_len > 0) {
+        memcpy(*buf + *len, text, text_len);
+        *len += text_len;
+    }
+    (*buf)[*len] = '\0';
+    return 1;
+}
+
+static int planner_buf_append_str(char** buf, size_t* len, size_t* cap, const char* s) {
+    return planner_buf_append(buf, len, cap, s, strlen(s));
+}
+
+static int planner_buf_append_field_lines(char** buf, size_t* len, size_t* cap,
+                                          const char* key, const char* value) {
+    if (!value || value[0] == '\0') return 1;
+    const char* cursor = value;
+    while (*cursor) {
+        const char* nl = strchr(cursor, '\n');
+        size_t line_len = nl ? (size_t)(nl - cursor) : strlen(cursor);
+        if (line_len > 0) {
+            if (!planner_buf_append_str(buf, len, cap, key) ||
+                !planner_buf_append_str(buf, len, cap, ": ") ||
+                !planner_buf_append(buf, len, cap, cursor, line_len) ||
+                !planner_buf_append(buf, len, cap, "\n", 1)) {
+                return 0;
+            }
+        }
+        cursor += line_len;
+        if (nl) cursor++;
+    }
+    return 1;
+}
+
+static int planner_is_end_style_line(const char* line, size_t line_len) {
+    size_t start = 0;
+    size_t end = line_len;
+    while (start < end && isspace((unsigned char)line[start])) start++;
+    while (end > start && isspace((unsigned char)line[end - 1])) end--;
+    return (end - start) == 9 && strncmp(line + start, "END_STYLE", 9) == 0;
+}
+
+int parse_spec_json(const char* json, const char* forced_name, ProjectSpec* out,
+                    char* err, size_t err_size) {
+    if (err && err_size > 0) err[0] = '\0';
+    if (!json || !forced_name || !out) {
+        planner_append_error(err, err_size, "invalid arguments to parse_spec_json");
+        return 0;
+    }
+
+    memset(out, 0, sizeof(*out));
+
+    if (!is_valid_name(forced_name) || strlen(forced_name) >= sizeof(out->project_name)) {
+        planner_append_error(err, err_size,
+                             "PROJECT_NAME must use only letters, numbers, '_' and '-' and fit %zu bytes",
+                             sizeof(out->project_name) - 1);
+        return 0;
+    }
+
+    cJSON* root = cJSON_Parse(json);
+    if (!root || !cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        planner_append_error(err, err_size, "spec JSON must be a valid JSON object");
+        return 0;
+    }
+
+    int ok = 1;
+    const cJSON* objectives = cJSON_GetObjectItemCaseSensitive(root, "objectives");
+    const cJSON* tech_stack = cJSON_GetObjectItemCaseSensitive(root, "tech_stack");
+    const cJSON* rules = cJSON_GetObjectItemCaseSensitive(root, "rules");
+    const cJSON* is_graphical = cJSON_GetObjectItemCaseSensitive(root, "is_graphical");
+
+    if (!planner_join_json_lines(objectives, out->objective, sizeof(out->objective),
+                                 1, "objectives", err, err_size)) {
+        ok = 0;
+    }
+    if (!planner_join_json_lines(tech_stack, out->tech_stack, sizeof(out->tech_stack),
+                                 1, "tech_stack", err, err_size)) {
+        ok = 0;
+    }
+    if (!planner_join_json_lines(rules, out->rules, sizeof(out->rules),
+                                 0, "rules", err, err_size)) {
+        ok = 0;
+    }
+    if (!cJSON_IsBool(is_graphical)) {
+        planner_append_error(err, err_size, "is_graphical must be a boolean");
+        ok = 0;
+    } else {
+        out->is_graphical = cJSON_IsTrue(is_graphical) ? 1 : 0;
+    }
+
+    cJSON_Delete(root);
+
+    if (!ok) {
+        memset(out, 0, sizeof(*out));
+        return 0;
+    }
+
+    snprintf(out->project_name, sizeof(out->project_name), "%s", forced_name);
+    return 1;
+}
+
+int parse_architecture_json(const char* json, PlannedFile* files, int max_files,
+                            int* out_count, char** out_style,
+                            char* err, size_t err_size) {
+    if (err && err_size > 0) err[0] = '\0';
+    if (out_count) *out_count = 0;
+    if (out_style) *out_style = NULL;
+
+    if (!json || !files || max_files <= 0 || !out_count || !out_style) {
+        planner_append_error(err, err_size, "invalid arguments to parse_architecture_json");
+        return 0;
+    }
+
+    cJSON* root = cJSON_Parse(json);
+    if (!root || !cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        planner_append_error(err, err_size, "architecture JSON must be a valid JSON object");
+        return 0;
+    }
+
+    int ok = 1;
+    const cJSON* files_arr = cJSON_GetObjectItemCaseSensitive(root, "files");
+    const cJSON* style_item = cJSON_GetObjectItemCaseSensitive(root, "style_contract");
+
+    if (!cJSON_IsArray(files_arr)) {
+        planner_append_error(err, err_size, "files must be a non-empty array");
+        ok = 0;
+    } else {
+        int count = cJSON_GetArraySize(files_arr);
+        if (count == 0) {
+            planner_append_error(err, err_size, "files must not be empty");
+            ok = 0;
+        } else if (count > max_files) {
+            planner_append_error(err, err_size, "files count %d exceeds limit %d",
+                                 count, max_files);
+            ok = 0;
+        } else {
+            int idx = 0;
+            const cJSON* entry = NULL;
+            cJSON_ArrayForEach(entry, files_arr) {
+                if (!cJSON_IsObject(entry)) {
+                    planner_append_error(err, err_size, "files[%d] must be an object", idx);
+                    ok = 0;
+                    idx++;
+                    continue;
+                }
+                const cJSON* path_item = cJSON_GetObjectItemCaseSensitive(entry, "path");
+                const cJSON* resp_item = cJSON_GetObjectItemCaseSensitive(entry, "responsibility");
+
+                if (!cJSON_IsString(path_item) || !path_item->valuestring ||
+                    path_item->valuestring[0] == '\0') {
+                    planner_append_error(err, err_size, "files[%d].path must be a non-empty string", idx);
+                    ok = 0;
+                } else if (strpbrk(path_item->valuestring, "\r\n\t") != NULL ||
+                           !is_safe_relative_path(path_item->valuestring)) {
+                    planner_append_error(err, err_size,
+                                         "files[%d].path '%s' is not a safe relative path",
+                                         idx, path_item->valuestring);
+                    ok = 0;
+                } else if (strlen(path_item->valuestring) >= sizeof(files[idx].path)) {
+                    planner_append_error(err, err_size, "files[%d].path exceeds %zu bytes",
+                                         idx, sizeof(files[idx].path) - 1);
+                    ok = 0;
+                } else {
+                    snprintf(files[idx].path, sizeof(files[idx].path), "%s",
+                             path_item->valuestring);
+                }
+
+                if (!cJSON_IsString(resp_item) || !resp_item->valuestring) {
+                    planner_append_error(err, err_size,
+                                         "files[%d].responsibility must be a string", idx);
+                    ok = 0;
+                } else if (!planner_copy_sanitized_line(resp_item->valuestring,
+                                                        files[idx].responsibility,
+                                                        sizeof(files[idx].responsibility),
+                                                        1)) {
+                    planner_append_error(err, err_size,
+                                         "files[%d].responsibility exceeds %zu bytes",
+                                         idx, sizeof(files[idx].responsibility) - 1);
+                    ok = 0;
+                }
+                idx++;
+            }
+            if (ok) {
+                *out_count = idx;
+            }
+        }
+    }
+
+    char* style_copy = NULL;
+    if (!cJSON_IsString(style_item) || !style_item->valuestring) {
+        planner_append_error(err, err_size, "style_contract must be a string");
+        ok = 0;
+    } else {
+        size_t style_len = strlen(style_item->valuestring);
+        if (style_len == 0) {
+            planner_append_error(err, err_size, "style_contract must not be empty");
+            ok = 0;
+        } else if (style_len > MAX_STYLE_BYTES) {
+            planner_append_error(err, err_size, "style_contract exceeds %d bytes",
+                                 MAX_STYLE_BYTES);
+            ok = 0;
+        } else {
+            style_copy = malloc(style_len + 1);
+            if (!style_copy) {
+                planner_append_error(err, err_size, "out of memory copying style_contract");
+                ok = 0;
+            } else {
+                memcpy(style_copy, style_item->valuestring, style_len + 1);
+            }
+        }
+    }
+
+    cJSON_Delete(root);
+
+    if (!ok) {
+        free(style_copy);
+        *out_count = 0;
+        *out_style = NULL;
+        return 0;
+    }
+
+    *out_style = style_copy;
+    return 1;
+}
+
+int parse_tasks_json(const char* json, Project* project, char* err, size_t err_size) {
+    if (err && err_size > 0) err[0] = '\0';
+    if (!json || !project) {
+        planner_append_error(err, err_size, "invalid arguments to parse_tasks_json");
+        return 0;
+    }
+
+    cJSON* root = cJSON_Parse(json);
+    if (!root || !cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        planner_append_error(err, err_size, "tasks JSON must be a valid JSON object");
+        return 0;
+    }
+
+    const cJSON* goals = cJSON_GetObjectItemCaseSensitive(root, "goals");
+    if (!cJSON_IsArray(goals) || cJSON_GetArraySize(goals) == 0) {
+        cJSON_Delete(root);
+        planner_append_error(err, err_size, "goals must be a non-empty array");
+        return 0;
+    }
+
+    /* Preserve project->name, objective, tech_stack, rules, style. */
+    project->task_count = 0;
+    memset(project->tasks, 0, sizeof(project->tasks));
+
+    int ok = 1;
+    int total_seen = 0;
+    int goal_idx = 0;
+    const cJSON* goal_item = NULL;
+
+    cJSON_ArrayForEach(goal_item, goals) {
+        if (!cJSON_IsObject(goal_item)) {
+            planner_append_error(err, err_size, "goals[%d] must be an object", goal_idx);
+            ok = 0;
+            goal_idx++;
+            continue;
+        }
+
+        const cJSON* gname_item = cJSON_GetObjectItemCaseSensitive(goal_item, "name");
+        const cJSON* gtasks_item = cJSON_GetObjectItemCaseSensitive(goal_item, "tasks");
+        char goal_name[sizeof(project->tasks[0].goal)] = "";
+
+        if (!cJSON_IsString(gname_item) || !gname_item->valuestring ||
+            gname_item->valuestring[0] == '\0') {
+            planner_append_error(err, err_size, "goals[%d].name must be a non-empty string",
+                                 goal_idx);
+            ok = 0;
+        } else if (!planner_copy_sanitized_line(gname_item->valuestring, goal_name,
+                                                sizeof(goal_name), 1)) {
+            planner_append_error(err, err_size, "goals[%d].name exceeds %zu bytes",
+                                 goal_idx, sizeof(goal_name) - 1);
+            ok = 0;
+        }
+
+        if (!cJSON_IsArray(gtasks_item)) {
+            planner_append_error(err, err_size, "goals[%d].tasks must be an array", goal_idx);
+            ok = 0;
+            goal_idx++;
+            continue;
+        }
+
+        const cJSON* task_item = NULL;
+        cJSON_ArrayForEach(task_item, gtasks_item) {
+            total_seen++;
+            int task_num = total_seen;
+            if (total_seen > MAX_TASKS) {
+                if (total_seen == MAX_TASKS + 1) {
+                    planner_append_error(err, err_size, "too many tasks (max %d)", MAX_TASKS);
+                }
+                ok = 0;
+                continue;
+            }
+
+            Task* task = &project->tasks[project->task_count++];
+            memset(task, 0, sizeof(*task));
+            snprintf(task->goal, sizeof(task->goal), "%s", goal_name);
+
+            if (!cJSON_IsObject(task_item)) {
+                planner_append_error(err, err_size, "task %d: must be an object", task_num);
+                ok = 0;
+                continue;
+            }
+
+            const cJSON* desc_item = cJSON_GetObjectItemCaseSensitive(task_item, "description");
+            const cJSON* kind_item = cJSON_GetObjectItemCaseSensitive(task_item, "kind");
+            const cJSON* file_item = cJSON_GetObjectItemCaseSensitive(task_item, "file");
+            const cJSON* reads_item = cJSON_GetObjectItemCaseSensitive(task_item, "reads");
+            const cJSON* verify_item = cJSON_GetObjectItemCaseSensitive(task_item, "verify");
+            const cJSON* run_item = cJSON_GetObjectItemCaseSensitive(task_item, "run");
+            const cJSON* ui_item = cJSON_GetObjectItemCaseSensitive(task_item, "ui");
+
+            if (!cJSON_IsString(desc_item) || !desc_item->valuestring) {
+                planner_append_error(err, err_size, "task %d: description must be a string",
+                                     task_num);
+                ok = 0;
+            } else {
+                /* Preserve lengths > 300 (up to 511) so the validator catches them. */
+                size_t dlen = strlen(desc_item->valuestring);
+                if (dlen >= sizeof(task->description)) dlen = sizeof(task->description) - 1;
+                memcpy(task->description, desc_item->valuestring, dlen);
+                task->description[dlen] = '\0';
+                planner_sanitize_single_line(task->description);
+                char* trimmed = trim(task->description);
+                if (trimmed != task->description) {
+                    memmove(task->description, trimmed, strlen(trimmed) + 1);
+                }
+            }
+
+            const char* kind = (cJSON_IsString(kind_item) && kind_item->valuestring)
+                                   ? kind_item->valuestring
+                                   : "";
+            int is_file = strcmp(kind, "file") == 0;
+            int is_run = strcmp(kind, "run") == 0;
+            if (!is_file && !is_run) {
+                planner_append_error(err, err_size,
+                                     "task %d: kind must be \"file\" or \"run\"", task_num);
+                ok = 0;
+                continue;
+            }
+
+            const char* file_str = (cJSON_IsString(file_item) && file_item->valuestring)
+                                       ? file_item->valuestring
+                                       : NULL;
+            const char* verify_str = (cJSON_IsString(verify_item) && verify_item->valuestring)
+                                         ? verify_item->valuestring
+                                         : NULL;
+            const char* run_str = (cJSON_IsString(run_item) && run_item->valuestring)
+                                      ? run_item->valuestring
+                                      : NULL;
+
+            if (!file_str) {
+                planner_append_error(err, err_size, "task %d: file must be a string", task_num);
+                ok = 0;
+                file_str = "";
+            }
+            if (!verify_str) {
+                planner_append_error(err, err_size, "task %d: verify must be a string", task_num);
+                ok = 0;
+                verify_str = "";
+            }
+            if (!run_str) {
+                planner_append_error(err, err_size, "task %d: run must be a string", task_num);
+                ok = 0;
+                run_str = "";
+            }
+
+            if (is_file) {
+                task->is_command = 0;
+                if (run_str[0] != '\0') {
+                    planner_append_error(err, err_size,
+                                         "task %d: kind \"file\" must leave run empty",
+                                         task_num);
+                    ok = 0;
+                }
+                if (!planner_copy_sanitized_line(file_str, task->file, sizeof(task->file), 1)) {
+                    planner_append_error(err, err_size, "task %d: file exceeds %zu bytes",
+                                         task_num, sizeof(task->file) - 1);
+                    ok = 0;
+                }
+                if (!planner_copy_sanitized_line(verify_str, task->verify,
+                                                 sizeof(task->verify), 1)) {
+                    planner_append_error(err, err_size, "task %d: verify exceeds %zu bytes",
+                                         task_num, sizeof(task->verify) - 1);
+                    ok = 0;
+                }
+                if (!planner_join_json_csv(reads_item, task->reads, sizeof(task->reads),
+                                           "reads", task_num, err, err_size)) {
+                    ok = 0;
+                }
+                if (!planner_join_json_csv(ui_item, task->ui, sizeof(task->ui),
+                                           "ui", task_num, err, err_size)) {
+                    ok = 0;
+                }
+            } else {
+                task->is_command = 1;
+                if (file_str[0] != '\0') {
+                    planner_append_error(err, err_size,
+                                         "task %d: kind \"run\" must leave file empty",
+                                         task_num);
+                    ok = 0;
+                }
+                if (verify_str[0] != '\0') {
+                    planner_append_error(err, err_size,
+                                         "task %d: kind \"run\" must leave verify empty",
+                                         task_num);
+                    ok = 0;
+                }
+                if (!planner_copy_sanitized_line(run_str, task->verify,
+                                                 sizeof(task->verify), 1)) {
+                    planner_append_error(err, err_size, "task %d: run exceeds %zu bytes",
+                                         task_num, sizeof(task->verify) - 1);
+                    ok = 0;
+                }
+            }
+        }
+        goal_idx++;
+    }
+
+    cJSON_Delete(root);
+
+    if (project->task_count == 0) {
+        planner_append_error(err, err_size, "no TASK found");
+        return 0;
+    }
+    return ok;
+}
+
+int validate_generated_plan_collect_errors(const Project* project,
+                                           char* errors, size_t errors_size) {
+    if (errors && errors_size > 0) errors[0] = '\0';
+    if (!project) {
+        planner_append_error(errors, errors_size, "project is NULL");
+        return 0;
+    }
+
+    int valid = 1;
+
+    if (!is_valid_name(project->name)) {
+        planner_append_error(errors, errors_size,
+                             "PROJECT_NAME must use only letters, numbers, '_' and '-'");
+        valid = 0;
+    }
+    if (project->objective[0] == '\0' || strlen(project->objective) > 1023) {
+        planner_append_error(errors, errors_size,
+                             "OBJECTIVE must be non-empty and within 1023 bytes");
+        valid = 0;
+    }
+    if (project->tech_stack[0] == '\0' || strlen(project->tech_stack) > 511) {
+        planner_append_error(errors, errors_size,
+                             "TECH_STACK must be non-empty and within 511 bytes");
+        valid = 0;
+    }
+    if (strlen(project->rules) > 1023) {
+        planner_append_error(errors, errors_size, "RULES must be within 1023 bytes");
+        valid = 0;
+    }
+    if (!project->style || project->style[0] == '\0' ||
+        strlen(project->style) > MAX_STYLE_BYTES) {
+        planner_append_error(errors, errors_size,
+                             "STYLE must contain a shared contract within %d bytes",
+                             MAX_STYLE_BYTES);
+        valid = 0;
+    }
+
+    if (project->task_count <= 0) {
+        planner_append_error(errors, errors_size, "no TASK found");
+        return 0;
+    }
+    if (project->task_count > MAX_TASKS) {
+        planner_append_error(errors, errors_size, "too many tasks (max %d)", MAX_TASKS);
+        valid = 0;
+    }
+
+    int count = project->task_count < MAX_TASKS ? project->task_count : MAX_TASKS;
+    for (int i = 0; i < count; i++) {
+        const Task* task = &project->tasks[i];
+        int task_num = i + 1;
+
+        if (task->goal[0] == '\0') {
+            planner_append_error(errors, errors_size, "task %d: GOAL is empty", task_num);
+            valid = 0;
+        }
+        if (task->description[0] == '\0' || strlen(task->description) > 300) {
+            planner_append_error(errors, errors_size,
+                                 "task %d: description must be 1 to 300 bytes", task_num);
+            valid = 0;
+        }
+
+        if (task->is_command) {
+            if (task->file[0] != '\0') {
+                planner_append_error(errors, errors_size,
+                                     "task %d: RUN task must not set FILE", task_num);
+                valid = 0;
+            }
+            if (task->verify[0] == '\0') {
+                planner_append_error(errors, errors_size,
+                                     "task %d: RUN command is empty", task_num);
+                valid = 0;
+            }
+            continue;
+        }
+
+        if (!is_safe_relative_path(task->file)) {
+            planner_append_error(errors, errors_size,
+                                 "task %d: FILE must be a safe relative path inside the project",
+                                 task_num);
+            valid = 0;
+        }
+
+        if (task->reads[0] != '\0') {
+            char list[sizeof(task->reads)];
+            snprintf(list, sizeof(list), "%s", task->reads);
+            for (char* path = strtok(list, ","); path; path = strtok(NULL, ",")) {
+                path = trim(path);
+                if (!is_safe_relative_path(path)) {
+                    planner_append_error(errors, errors_size,
+                                         "task %d: READS entry '%s' must be a safe relative path",
+                                         task_num, path);
+                    valid = 0;
+                    continue;
+                }
+                int found = 0;
+                for (int prev = 0; prev < i; prev++) {
+                    if (!project->tasks[prev].is_command &&
+                        strcmp(project->tasks[prev].file, path) == 0) {
+                        found = 1;
+                        break;
+                    }
+                }
+                if (!found) {
+                    planner_append_error(errors, errors_size,
+                                         "task %d: READS entry '%s' must name a FILE output from an earlier task",
+                                         task_num, path);
+                    valid = 0;
+                }
+            }
+        }
+
+        if (!valid_ui_list(task->ui)) {
+            planner_append_error(errors, errors_size,
+                                 "task %d: UI must list file names that exist in %s",
+                                 task_num, UI_TEMPLATES_DIR);
+            valid = 0;
+        }
+    }
+
+    if (project->task_count <= MAX_TASKS &&
+        !project->tasks[project->task_count - 1].is_command) {
+        planner_append_error(errors, errors_size,
+                             "plan must end with a RUN task that checks the integrated project");
+        valid = 0;
+    }
+
+    return valid;
+}
+
+char* compile_project_to_template(const Project* project) {
+    if (!project) return NULL;
+
+    char* buf = NULL;
+    size_t len = 0;
+    size_t cap = 0;
+
+    if (!planner_buf_append_str(&buf, &len, &cap, "PROJECT_NAME: ") ||
+        !planner_buf_append_str(&buf, &len, &cap, project->name) ||
+        !planner_buf_append_str(&buf, &len, &cap, "\n")) {
+        free(buf);
+        return NULL;
+    }
+
+    if (!planner_buf_append_field_lines(&buf, &len, &cap, "OBJECTIVE", project->objective) ||
+        !planner_buf_append_field_lines(&buf, &len, &cap, "TECH_STACK", project->tech_stack) ||
+        !planner_buf_append_field_lines(&buf, &len, &cap, "RULES", project->rules)) {
+        free(buf);
+        return NULL;
+    }
+
+    if (project->style && project->style[0] != '\0') {
+        if (!planner_buf_append_str(&buf, &len, &cap, "STYLE:\n")) {
+            free(buf);
+            return NULL;
+        }
+
+        const char* cursor = project->style;
+        while (*cursor) {
+            const char* nl = strchr(cursor, '\n');
+            size_t line_len = nl ? (size_t)(nl - cursor) : strlen(cursor);
+            size_t emit_len = line_len;
+            while (emit_len > 0 && cursor[emit_len - 1] == '\r') emit_len--;
+
+            if (planner_is_end_style_line(cursor, emit_len)) {
+                if (!planner_buf_append_str(&buf, &len, &cap, "# ")) {
+                    free(buf);
+                    return NULL;
+                }
+            }
+            if (!planner_buf_append(&buf, &len, &cap, cursor, emit_len) ||
+                !planner_buf_append(&buf, &len, &cap, "\n", 1)) {
+                free(buf);
+                return NULL;
+            }
+            cursor += line_len;
+            if (nl) cursor++;
+        }
+
+        if (!planner_buf_append_str(&buf, &len, &cap, "END_STYLE\n")) {
+            free(buf);
+            return NULL;
+        }
+    }
+
+    const char* last_goal = NULL;
+    int count = project->task_count < MAX_TASKS ? project->task_count : MAX_TASKS;
+    for (int i = 0; i < count; i++) {
+        const Task* task = &project->tasks[i];
+        if (!last_goal || strcmp(task->goal, last_goal) != 0) {
+            if (!planner_buf_append_str(&buf, &len, &cap, "\nGOAL: ") ||
+                !planner_buf_append_str(&buf, &len, &cap, task->goal) ||
+                !planner_buf_append_str(&buf, &len, &cap, "\n")) {
+                free(buf);
+                return NULL;
+            }
+            last_goal = task->goal;
+        }
+
+        if (!planner_buf_append_str(&buf, &len, &cap, "TASK: ") ||
+            !planner_buf_append_str(&buf, &len, &cap, task->description) ||
+            !planner_buf_append_str(&buf, &len, &cap, "\n")) {
+            free(buf);
+            return NULL;
+        }
+
+        if (task->is_command) {
+            if (!planner_buf_append_str(&buf, &len, &cap, "RUN: ") ||
+                !planner_buf_append_str(&buf, &len, &cap, task->verify) ||
+                !planner_buf_append_str(&buf, &len, &cap, "\n")) {
+                free(buf);
+                return NULL;
+            }
+        } else {
+            if (!planner_buf_append_str(&buf, &len, &cap, "FILE: ") ||
+                !planner_buf_append_str(&buf, &len, &cap, task->file) ||
+                !planner_buf_append_str(&buf, &len, &cap, "\n")) {
+                free(buf);
+                return NULL;
+            }
+            if (task->reads[0] != '\0') {
+                if (!planner_buf_append_str(&buf, &len, &cap, "READS: ") ||
+                    !planner_buf_append_str(&buf, &len, &cap, task->reads) ||
+                    !planner_buf_append_str(&buf, &len, &cap, "\n")) {
+                    free(buf);
+                    return NULL;
+                }
+            }
+            if (task->verify[0] != '\0') {
+                if (!planner_buf_append_str(&buf, &len, &cap, "VERIFY: ") ||
+                    !planner_buf_append_str(&buf, &len, &cap, task->verify) ||
+                    !planner_buf_append_str(&buf, &len, &cap, "\n")) {
+                    free(buf);
+                    return NULL;
+                }
+            }
+            if (task->ui[0] != '\0') {
+                if (!planner_buf_append_str(&buf, &len, &cap, "UI: ") ||
+                    !planner_buf_append_str(&buf, &len, &cap, task->ui) ||
+                    !planner_buf_append_str(&buf, &len, &cap, "\n")) {
+                    free(buf);
+                    return NULL;
+                }
+            }
+        }
+    }
+
+    return buf;
 }
 
 #endif
