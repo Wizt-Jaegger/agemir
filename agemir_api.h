@@ -77,15 +77,25 @@ AgemirRuntime *agemir_runtime_create(void);
 void agemir_runtime_destroy(AgemirRuntime *runtime);
 
 /*
- * Settings keys are username, model, project_path, language, and benchmark_v2
- * for get; set accepts username, model, project_path, and language. String
- * results are copied into the caller's buffer. A too-small output buffer fails
- * without allocating.
+ * Settings keys for get are username, model, project_path, language,
+ * benchmark_v2, provider, api_base_url, api_model, and api_key_set.
+ * Set accepts username, model, project_path, language, provider,
+ * api_base_url, api_model, and api_key (write-only: get always clears the
+ * output buffer and returns 0). api_base_url, api_model, and api_key are
+ * scoped per active online provider and rejected when provider is ollama.
+ * String results are copied into the caller's buffer. A too-small output
+ * buffer fails without allocating.
  */
 int agemir_runtime_get_setting(AgemirRuntime *runtime, const char *key,
                                char *value, size_t value_size);
 int agemir_runtime_set_setting(AgemirRuntime *runtime, const char *key,
                                const char *value);
+/*
+ * Probes connectivity for the active provider with a minimal request.
+ * Returns 1 on success, or 0 with a redacted error message copied to error.
+ */
+int agemir_runtime_test_provider(AgemirRuntime *runtime, char *error,
+                                 size_t error_size);
 /* Checks only whether the Ollama executable is installed; it does not start it. */
 int agemir_runtime_ollama_available(void);
 /* Project indices are zero-based; returned fields are copied into the struct. */

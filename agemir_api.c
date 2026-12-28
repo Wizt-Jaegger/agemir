@@ -92,18 +92,46 @@ static void set_api_error(char *error, size_t error_size, const char *message) {
     error[length] = '\0';
 }
 
+static int is_custom_openai_url(const ProviderConfig *cfg) {
+    if (!cfg || cfg->kind != PROVIDER_OPENAI || cfg->base_url[0] == '\0') return 0;
+    char norm[256];
+    snprintf(norm, sizeof(norm), "%s", cfg->base_url);
+    provider_strip_trailing_slashes(norm);
+    return strcmp(norm, provider_default_base_url(PROVIDER_OPENAI)) != 0;
+}
+
 /* API callers cannot answer the legacy CLI's install prompt on stdin. */
-static int prepare_api_execution(char *error, size_t error_size) {
+static int prepare_api_execution(const ProviderConfig *cfg, char *error, size_t error_size) {
+    if (!cfg) {
+        set_api_error(error, error_size, "Invalid provider configuration.");
+        return 0;
+    }
+    if (cfg->kind == PROVIDER_OLLAMA) {
+        if (provider_has_transport_hook()) return 1;
 #if OLLAMA_ENABLED
-    if (!ollama_installed()) {
+        if (!ollama_installed()) {
+            set_api_error(error, error_size,
+                          "Ollama is not installed; install it before starting this request.");
+            return 0;
+        }
+#endif
+        if (!ensure_ollama_ready()) {
+            set_api_error(error, error_size,
+                          "Ollama could not be started; check that it is installed and available.");
+            return 0;
+        }
+        return 1;
+    }
+#if !OLLAMA_ENABLED
+    if (!provider_has_transport_hook()) {
         set_api_error(error, error_size,
-                      "Ollama is not installed; install it before starting this request.");
+                      "Online provider disabled in simulation build (compile with -DOLLAMA_ENABLED=1).");
         return 0;
     }
 #endif
-    if (!ensure_ollama_ready()) {
+    if (!cfg->api_key[0] && !is_custom_openai_url(cfg)) {
         set_api_error(error, error_size,
-                      "Ollama could not be started; check that it is installed and available.");
+                      "API key is not configured for the selected provider.");
         return 0;
     }
     return 1;
@@ -134,8 +162,44 @@ int agemir_runtime_ollama_available(void) {
 
 int agemir_runtime_get_setting(AgemirRuntime *runtime, const char *key,
                                char *value, size_t value_size) {
+    if (key && value && value_size > 0 && strcmp(key, "api_key") == 0) {
+        value[0] = '\0';
+        return 0;
+    }
     if (!runtime || !key || !value || value_size == 0) return 0;
     char setting[512];
+    if (strcmp(key, "provider") == 0) {
+        return copy_api_text(value, value_size,
+                             provider_kind_name(agemir_active_provider_kind()));
+    }
+    if (strcmp(key, "api_base_url") == 0) {
+        ProviderKind kind = agemir_active_provider_kind();
+        char scoped[64];
+        setting[0] = '\0';
+        if (agemir_provider_scoped_key(kind, "api_base_url", scoped, sizeof(scoped))) {
+            if (!config_get(scoped, setting, sizeof(setting))) setting[0] = '\0';
+        }
+        return copy_api_text(value, value_size, setting);
+    }
+    if (strcmp(key, "api_model") == 0) {
+        ProviderKind kind = agemir_active_provider_kind();
+        char scoped[64];
+        setting[0] = '\0';
+        if (agemir_provider_scoped_key(kind, "api_model", scoped, sizeof(scoped))) {
+            if (!config_get(scoped, setting, sizeof(setting))) setting[0] = '\0';
+        }
+        return copy_api_text(value, value_size, setting);
+    }
+    if (strcmp(key, "api_key_set") == 0) {
+        ProviderKind kind = agemir_active_provider_kind();
+        int has_key = 0;
+        if (kind != PROVIDER_OLLAMA) {
+            char tmp_key[256];
+            has_key = provider_resolve_api_key(kind, tmp_key, sizeof(tmp_key));
+            agemir_wipe_memory(tmp_key, sizeof(tmp_key));
+        }
+        return copy_api_text(value, value_size, has_key ? "1" : "0");
+    }
     if (strcmp(key, "username") == 0) {
         if (!config_get(key, setting, sizeof(setting))) setting[0] = '\0';
         return copy_api_text(value, value_size, setting);
@@ -160,6 +224,36 @@ int agemir_runtime_get_setting(AgemirRuntime *runtime, const char *key,
 int agemir_runtime_set_setting(AgemirRuntime *runtime, const char *key,
                                const char *value) {
     if (!runtime || !key || !value) return 0;
+    if (strcmp(key, "provider") == 0) {
+        ProviderKind kind = PROVIDER_OLLAMA;
+        if (!provider_kind_from_name(value, &kind)) return 0;
+        config_set("provider", provider_kind_name(kind));
+        return 1;
+    }
+    if (strcmp(key, "api_base_url") == 0) {
+        ProviderKind kind = agemir_active_provider_kind();
+        if (kind == PROVIDER_OLLAMA || !agemir_is_valid_api_base_url(value)) return 0;
+        char scoped[64];
+        if (!agemir_provider_scoped_key(kind, "api_base_url", scoped, sizeof(scoped))) return 0;
+        config_set(scoped, value);
+        return 1;
+    }
+    if (strcmp(key, "api_model") == 0) {
+        ProviderKind kind = agemir_active_provider_kind();
+        if (kind == PROVIDER_OLLAMA || strlen(value) >= 128 || strpbrk(value, "\r\n")) return 0;
+        char scoped[64];
+        if (!agemir_provider_scoped_key(kind, "api_model", scoped, sizeof(scoped))) return 0;
+        config_set(scoped, value);
+        return 1;
+    }
+    if (strcmp(key, "api_key") == 0) {
+        ProviderKind kind = agemir_active_provider_kind();
+        if (kind == PROVIDER_OLLAMA || strlen(value) >= 256 || strpbrk(value, "\r\n")) return 0;
+        return provider_store_api_key(kind, value);
+    }
+    if (strcmp(key, "api_key_set") == 0) {
+        return 0;
+    }
     if (strcmp(key, "username") == 0) {
         if (strlen(value) == 0 || strlen(value) >= sizeof(username) ||
             strpbrk(value, "\r\n")) return 0;
@@ -223,6 +317,51 @@ int agemir_runtime_current_model(AgemirRuntime *runtime, char *tag, size_t tag_s
     return copy_api_text(tag, tag_size, selected);
 }
 
+int agemir_runtime_test_provider(AgemirRuntime *runtime, char *error,
+                                 size_t error_size) {
+    set_api_error(error, error_size, "");
+    if (!runtime) {
+        set_api_error(error, error_size, "runtime is required");
+        return 0;
+    }
+
+    ProviderKind kind = agemir_active_provider_kind();
+    char model[128];
+    int is_auto = 0;
+    agemir_resolve_provider_model(kind, runtime->benchmark_tps, model,
+                                  sizeof(model), &is_auto);
+
+    ProviderConfig cfg;
+    agemir_build_provider_config(&cfg, model);
+    cfg.max_output_tokens = 16;
+    cfg.timeout_seconds = 30;
+
+    if (!prepare_api_execution(&cfg, error, error_size)) {
+        agemir_wipe_memory(&cfg, sizeof(cfg));
+        return 0;
+    }
+
+    ProviderRequest req = {
+        "You are a connectivity check. Reply briefly.",
+        "Reply with OK",
+        NULL,
+        NULL,
+        "connectivity_check",
+        16
+    };
+    ProviderResponse resp;
+    provider_complete(&cfg, &req, &resp);
+    int ok = resp.ok ? 1 : 0;
+    if (!ok && error && error_size > 0) {
+        provider_copy_redacted_snippet(
+            resp.error[0] ? resp.error : "Provider connectivity check failed.",
+            error, error_size, cfg.api_key);
+    }
+    provider_response_free(&resp);
+    agemir_wipe_memory(&cfg, sizeof(cfg));
+    return ok;
+}
+
 int agemir_runtime_execute(AgemirRuntime *runtime, const AgemirRequest *request,
                            char *error, size_t error_size) {
     set_api_error(error, error_size, "");
@@ -233,13 +372,15 @@ int agemir_runtime_execute(AgemirRuntime *runtime, const AgemirRequest *request,
 
     api_set_phase(runtime, request->project_path, "preparing", "", 0, 0);
 
-    char selected_model[64];
+    ProviderKind active_kind = agemir_active_provider_kind();
+    char selected_model[128];
     const char *model = request->model;
     int is_auto = !model || !*model || strcmp(model, "auto") == 0;
     if (is_auto) {
-        int is_auto = 0;
-        current_model(runtime->benchmark_tps, total_ram_mb(), selected_model,
-                      sizeof(selected_model), &is_auto);
+        int resolved_auto = 0;
+        agemir_resolve_provider_model(active_kind, runtime->benchmark_tps,
+                                      selected_model, sizeof(selected_model),
+                                      &resolved_auto);
         model = selected_model;
     }
     if (strlen(model) >= sizeof(selected_model)) {
@@ -258,21 +399,24 @@ int agemir_runtime_execute(AgemirRuntime *runtime, const AgemirRequest *request,
             set_api_error(error, error_size, "tasks.txt not found in the project path");
             return 0;
         }
-        if (!prepare_api_execution(error, error_size)) {
+        ProviderConfig provider_cfg;
+        agemir_build_provider_config(&provider_cfg, model);
+        if (!prepare_api_execution(&provider_cfg, error, error_size)) {
             api_set_phase(runtime, request->project_path, "failed", error, 1, 0);
+            agemir_wipe_memory(&provider_cfg, sizeof(provider_cfg));
             return 0;
         }
         agent_progress_listener = api_progress_listener;
         agent_progress_context = runtime;
-        if (!run_agent(request->project_path, model)) {
-            agent_progress_listener = NULL;
-            agent_progress_context = NULL;
+        int started = run_agent_with_provider(&provider_cfg, request->project_path);
+        agent_progress_listener = NULL;
+        agent_progress_context = NULL;
+        agemir_wipe_memory(&provider_cfg, sizeof(provider_cfg));
+        if (!started) {
             set_api_error(error, error_size, "project run could not start; see console output");
             api_set_phase(runtime, request->project_path, "failed", error, 1, 0);
             return 0;
         }
-        agent_progress_listener = NULL;
-        agent_progress_context = NULL;
         AgemirStatus result;
         if (agemir_runtime_get_status(runtime, request->project_path, &result) &&
             (strcmp(result.state, "failed") == 0 ||
@@ -292,20 +436,47 @@ int agemir_runtime_execute(AgemirRuntime *runtime, const AgemirRequest *request,
                           "valid project path, name, and description are required");
             return 0;
         }
-        /* Keep the CLI's generation-specific automatic choice. */
-        if (is_auto && total_ram_mb() >= 12 * 1024 && runtime->benchmark_tps >= 10)
+        /* Keep the CLI's generation-specific automatic choice for local Ollama. */
+        if (active_kind == PROVIDER_OLLAMA && is_auto &&
+            total_ram_mb() >= 12 * 1024 && runtime->benchmark_tps >= 10) {
             model = "qwen2.5-coder:7b";
-        if (!prepare_api_execution(error, error_size)) {
+        }
+        ProviderConfig provider_cfg;
+        agemir_build_provider_config(&provider_cfg, model);
+        if (!prepare_api_execution(&provider_cfg, error, error_size)) {
             api_set_phase(runtime, request->project_path, "failed", error, 1, 0);
+            agemir_wipe_memory(&provider_cfg, sizeof(provider_cfg));
             return 0;
         }
-        if (!generate_project(model, request->project_name, request->project_path,
-                              request->description, request->graphical != 0)) {
-            set_api_error(error, error_size, "project generation failed; see console output");
-            api_set_phase(runtime, request->project_path, "failed", error, 1, 0);
+        agent_progress_listener = api_progress_listener;
+        agent_progress_context = runtime;
+        int generated = generate_project_with_provider(
+            &provider_cfg, request->project_name, request->project_path,
+            request->description, request->graphical != 0);
+        agent_progress_listener = NULL;
+        agent_progress_context = NULL;
+        AgemirStatus result;
+        memset(&result, 0, sizeof(result));
+        int has_status = agemir_runtime_get_status(runtime, request->project_path, &result);
+        if (!generated) {
+            const char *msg = (has_status && result.reason[0])
+                                  ? result.reason
+                                  : "project generation failed; see console output";
+            if (error && error_size > 0) {
+                provider_copy_redacted_snippet(msg, error, error_size,
+                                               provider_cfg.api_key);
+            }
+            if (!has_status || !result.failed) {
+                api_set_phase(runtime, request->project_path, "failed",
+                              (error && error[0]) ? error : msg, 1, 0);
+            }
+            agemir_wipe_memory(&provider_cfg, sizeof(provider_cfg));
             return 0;
         }
-        api_set_phase(runtime, request->project_path, "completed", "", 0, 1);
+        agemir_wipe_memory(&provider_cfg, sizeof(provider_cfg));
+        if (!has_status || !result.complete) {
+            api_set_phase(runtime, request->project_path, "completed", "", 0, 1);
+        }
         return 1;
     }
     if (request->operation == AGEMIR_GENERATE_TEMPLATE) {

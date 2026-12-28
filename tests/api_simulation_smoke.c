@@ -9,6 +9,30 @@
 #include <string.h>
 #include <time.h>
 
+static void check_cond(int cond, const char *expr, int line) {
+    if (!cond) {
+        fprintf(stderr, "CHECK FAILED at line %d: %s\n", line, expr);
+        abort();
+    }
+}
+#define CHECK(expr) check_cond((expr) != 0, #expr, __LINE__)
+
+static char *dup_env(const char *name) {
+    const char *val = getenv(name);
+    if (!val) return NULL;
+    char *copy = strdup(val);
+    CHECK(copy != NULL);
+    return copy;
+}
+
+static void restore_env(const char *name, const char *saved) {
+    if (saved) {
+        CHECK(setenv(name, saved, 1) == 0);
+    } else {
+        CHECK(unsetenv(name) == 0);
+    }
+}
+
 typedef struct WorkerRequest {
     AgemirRuntime *runtime;
     atomic_int done;
@@ -76,7 +100,47 @@ int main(void) {
     char text[16] = "";
     assert(fgets(text, sizeof(text), result));
     fclose(result);
-    assert(strcmp(text, "done") == 0);
+    CHECK(strcmp(text, "done") == 0);
+
+    /* Online provider probe must fail cleanly without hook in OLLAMA_ENABLED=0 build. */
+    char *saved_cfg = dup_env("AGEMIR_CONFIG_FILE");
+    char *saved_creds = dup_env("AGEMIR_CREDENTIALS_FILE");
+    char *saved_gemini = dup_env("GEMINI_API_KEY");
+    char *saved_openai = dup_env("OPENAI_API_KEY");
+    char *saved_anthropic = dup_env("ANTHROPIC_API_KEY");
+    char *saved_generic = dup_env("AGEMIR_API_KEY");
+    const char *cfg_path = "api-simulation-project/sim-config.txt";
+    const char *creds_path = "api-simulation-project/sim-creds.txt";
+    remove(cfg_path);
+    remove(creds_path);
+    CHECK(setenv("AGEMIR_CONFIG_FILE", cfg_path, 1) == 0);
+    CHECK(setenv("AGEMIR_CREDENTIALS_FILE", creds_path, 1) == 0);
+    CHECK(unsetenv("GEMINI_API_KEY") == 0);
+    CHECK(unsetenv("OPENAI_API_KEY") == 0);
+    CHECK(unsetenv("ANTHROPIC_API_KEY") == 0);
+    CHECK(unsetenv("AGEMIR_API_KEY") == 0);
+
+    CHECK(agemir_runtime_set_setting(runtime, "provider", "gemini"));
+    char probe_err[256] = "";
+    CHECK(!agemir_runtime_test_provider(runtime, probe_err, sizeof(probe_err)));
+    CHECK(probe_err[0] != '\0');
+    CHECK(strstr(probe_err, "simulation") != NULL);
+    CHECK(agemir_runtime_set_setting(runtime, "provider", "ollama"));
+
+    remove(cfg_path);
+    remove(creds_path);
+    restore_env("AGEMIR_CONFIG_FILE", saved_cfg);
+    restore_env("AGEMIR_CREDENTIALS_FILE", saved_creds);
+    restore_env("GEMINI_API_KEY", saved_gemini);
+    restore_env("OPENAI_API_KEY", saved_openai);
+    restore_env("ANTHROPIC_API_KEY", saved_anthropic);
+    restore_env("AGEMIR_API_KEY", saved_generic);
+    free(saved_cfg);
+    free(saved_creds);
+    free(saved_gemini);
+    free(saved_openai);
+    free(saved_anthropic);
+    free(saved_generic);
 
     agemir_runtime_destroy(runtime);
     puts("api simulation worker smoke: passed");

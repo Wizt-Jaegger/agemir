@@ -146,6 +146,86 @@ void get_or_prompt_username() {
 }
 
 // ==========================================
+//      Provider Configuration Helpers
+// ==========================================
+static void agemir_wipe_memory(void* ptr, size_t len) {
+    volatile unsigned char* p = (volatile unsigned char*)ptr;
+    while (len-- > 0) *p++ = 0;
+}
+
+static ProviderKind agemir_active_provider_kind(void) {
+    char name[32];
+    ProviderKind kind = PROVIDER_OLLAMA;
+    if (config_get("provider", name, sizeof(name)) &&
+        provider_kind_from_name(name, &kind)) {
+        return kind;
+    }
+    return PROVIDER_OLLAMA;
+}
+
+static int agemir_provider_scoped_key(ProviderKind kind, const char* suffix,
+                                      char* out, size_t out_size) {
+    if (kind == PROVIDER_OLLAMA || !suffix || !out || out_size == 0) return 0;
+    int written = snprintf(out, out_size, "%s_%s", provider_kind_name(kind), suffix);
+    return written > 0 && (size_t)written < out_size;
+}
+
+static int agemir_is_valid_api_base_url(const char* url) {
+    if (!url) return 0;
+    if (url[0] == '\0') return 1;
+    size_t len = strlen(url);
+    if (len >= 256) return 0;
+    size_t scheme_len = 0;
+    if (provider_starts_with_ci(url, "https://")) {
+        scheme_len = 8;
+    } else if (provider_starts_with_ci(url, "http://")) {
+        scheme_len = 7;
+    } else {
+        return 0;
+    }
+    if (len <= scheme_len) return 0;
+    for (size_t i = 0; i < len; i++) {
+        if (isspace((unsigned char)url[i])) return 0;
+    }
+    return 1;
+}
+
+static void agemir_build_provider_config(ProviderConfig* cfg, const char* model) {
+    ProviderKind kind = agemir_active_provider_kind();
+    provider_config_init(cfg, kind);
+    if (kind != PROVIDER_OLLAMA) {
+        cfg->base_url[0] = '\0';
+        char url_key[64];
+        if (agemir_provider_scoped_key(kind, "api_base_url", url_key, sizeof(url_key))) {
+            config_get(url_key, cfg->base_url, sizeof(cfg->base_url));
+        }
+        provider_resolve_api_key(kind, cfg->api_key, sizeof(cfg->api_key));
+    }
+    if (model && model[0]) {
+        snprintf(cfg->model, sizeof(cfg->model), "%s", model);
+    }
+}
+
+static void agemir_resolve_provider_model(ProviderKind kind, int benchmark_rate,
+                                          char* out, size_t out_size, int* is_auto) {
+    if (!out || out_size == 0) return;
+    out[0] = '\0';
+    if (kind == PROVIDER_OLLAMA) {
+        int effective_rate = benchmark_rate > 0 ? benchmark_rate : 24;
+        current_model(effective_rate, total_ram_mb(), out, out_size, is_auto);
+        return;
+    }
+    char model_key[64];
+    if (agemir_provider_scoped_key(kind, "api_model", model_key, sizeof(model_key)) &&
+        config_get(model_key, out, out_size)) {
+        if (is_auto) *is_auto = 0;
+    } else {
+        snprintf(out, out_size, "%s", provider_default_model(kind));
+        if (is_auto) *is_auto = 1;
+    }
+}
+
+// ==========================================
 //      Settings
 // ==========================================
 void change_name() {
@@ -205,19 +285,196 @@ void change_model(int benchmark_tps) {
     }
 }
 
+static int read_line_strict(char* buffer, size_t size) {
+    if (!buffer || size == 0) return 0;
+    if (!fgets(buffer, (int)size, stdin)) {
+        exit(EXIT_SUCCESS);
+    }
+    size_t len = strcspn(buffer, "\r\n");
+    if (buffer[len] != '\0') {
+        buffer[len] = '\0';
+        return 1;
+    }
+    if (!feof(stdin)) {
+        int ch = fgetc(stdin);
+        if (ch != '\n' && ch != EOF) {
+            while ((ch = fgetc(stdin)) != '\n' && ch != EOF) {}
+            buffer[0] = '\0';
+            return 0;
+        }
+    }
+    return 1;
+}
+
+void configure_provider(int benchmark_tps) {
+    int choice = -1;
+
+    while (choice != 0) {
+        ProviderKind kind = agemir_active_provider_kind();
+        char base_url[256] = "";
+        char api_model[128] = "";
+        int key_set = 0;
+
+        if (kind != PROVIDER_OLLAMA) {
+            char key_name[64];
+            if (agemir_provider_scoped_key(kind, "api_base_url", key_name, sizeof(key_name))) {
+                config_get(key_name, base_url, sizeof(base_url));
+            }
+            if (agemir_provider_scoped_key(kind, "api_model", key_name, sizeof(key_name))) {
+                config_get(key_name, api_model, sizeof(api_model));
+            }
+            char tmp_key[256];
+            key_set = provider_resolve_api_key(kind, tmp_key, sizeof(tmp_key));
+            agemir_wipe_memory(tmp_key, sizeof(tmp_key));
+        }
+
+        clean_screen();
+        printf("--- Provider & API ---\n\n");
+        printf("\tActive provider: %s\n", provider_kind_name(kind));
+        if (kind != PROVIDER_OLLAMA) {
+            printf("\tAPI base URL:    %s\n", base_url[0] ? base_url : "(default)");
+            printf("\tAPI model:       %s\n",
+                   api_model[0] ? api_model : provider_default_model(kind));
+            printf("\tAPI key:         %s\n", key_set ? "Key configured" : "No key set");
+        }
+        printf("\n");
+        printf("\t1. Select provider (ollama, gemini, openai, anthropic)\n");
+        printf("\t2. Set API base URL (online providers; blank resets to default)\n");
+        printf("\t3. Set API model (online providers; blank resets to default)\n");
+        printf("\t4. Set/clear API key (online providers; blank clears stored key)\n");
+        printf("\t5. Test connection\n");
+        printf("\t0. %s\n", ui_strings[40]);
+        printf("\t%s ", ui_strings[4]);
+        choice = read_int();
+
+        if (choice == 1) {
+            char name[32];
+            ProviderKind selected = PROVIDER_OLLAMA;
+            printf("Provider (ollama/gemini/openai/anthropic): ");
+            read_line(name, sizeof(name));
+            if (provider_kind_from_name(trim(name), &selected)) {
+                config_set("provider", provider_kind_name(selected));
+                printf("%s\n", ui_strings[46]);
+            } else {
+                printf("%s\n", ui_strings[20]);
+            }
+            wait_for_enter();
+        } else if (choice == 2) {
+            if (kind == PROVIDER_OLLAMA) {
+                printf("API base URL is only configurable for online providers.\n");
+            } else {
+                char input[256];
+                char key_name[64];
+                printf("API base URL (blank for default): ");
+                if (!read_line_strict(input, sizeof(input))) {
+                    printf("Invalid URL. Input is too long (max 255 bytes).\n");
+                } else {
+                    char* trimmed = trim(input);
+                    if (agemir_is_valid_api_base_url(trimmed) &&
+                        agemir_provider_scoped_key(kind, "api_base_url", key_name, sizeof(key_name))) {
+                        config_set(key_name, trimmed);
+                        printf("%s\n", ui_strings[46]);
+                    } else {
+                        printf("Invalid URL. Use http:// or https:// without spaces.\n");
+                    }
+                }
+            }
+            wait_for_enter();
+        } else if (choice == 3) {
+            if (kind == PROVIDER_OLLAMA) {
+                printf("API model is only configurable for online providers.\n");
+            } else {
+                char input[128];
+                char key_name[64];
+                printf("API model (blank for default): ");
+                if (!read_line_strict(input, sizeof(input))) {
+                    printf("Invalid model name. Input is too long (max 127 bytes).\n");
+                } else {
+                    char* trimmed = trim(input);
+                    if (strlen(trimmed) < 128 && !strpbrk(trimmed, "\r\n") &&
+                        agemir_provider_scoped_key(kind, "api_model", key_name, sizeof(key_name))) {
+                        config_set(key_name, trimmed);
+                        printf("%s\n", ui_strings[46]);
+                    } else {
+                        printf("Invalid model name.\n");
+                    }
+                }
+            }
+            wait_for_enter();
+        } else if (choice == 4) {
+            if (kind == PROVIDER_OLLAMA) {
+                printf("API key is only configurable for online providers.\n");
+            } else {
+                char key_input[260];
+                printf("Enter API key (blank clears stored key; never printed): ");
+                if (!read_line_strict(key_input, sizeof(key_input))) {
+                    printf("API key is too long (max 255 bytes).\n");
+                } else {
+                    char* trimmed = trim(key_input);
+                    if (strlen(trimmed) < 256 && !strpbrk(trimmed, "\r\n") &&
+                        provider_store_api_key(kind, trimmed)) {
+                        printf("%s\n", trimmed[0] ? "Key saved." : "Key cleared.");
+                    } else {
+                        printf("Could not update API key.\n");
+                    }
+                }
+                agemir_wipe_memory(key_input, sizeof(key_input));
+            }
+            wait_for_enter();
+        } else if (choice == 5) {
+            char probe_model[128];
+            int probe_auto = 0;
+            agemir_resolve_provider_model(kind, benchmark_tps, probe_model,
+                                          sizeof(probe_model), &probe_auto);
+            ProviderConfig cfg;
+            agemir_build_provider_config(&cfg, probe_model);
+            cfg.max_output_tokens = 16;
+            cfg.timeout_seconds = 30;
+            ProviderRequest req = {
+                "You are a connectivity check. Reply briefly.",
+                "Reply with OK",
+                NULL,
+                NULL,
+                "connectivity_check",
+                16
+            };
+            ProviderResponse resp;
+            printf("Testing %s (%s)...\n", provider_kind_name(kind), cfg.model);
+            if (provider_complete(&cfg, &req, &resp) && resp.ok) {
+                printf("Connection OK.\n");
+            } else {
+                char redacted[512];
+                provider_copy_redacted_snippet(
+                    resp.error[0] ? resp.error : "Connectivity check failed.",
+                    redacted, sizeof(redacted), cfg.api_key);
+                printf("Connection failed: %s\n", redacted);
+            }
+            provider_response_free(&resp);
+            agemir_wipe_memory(&cfg, sizeof(cfg));
+            wait_for_enter();
+        } else if (choice != 0) {
+            printf("%s\n", ui_strings[20]);
+            wait_for_enter();
+        }
+    }
+}
+
 void settings_menu(int benchmark_tps) {
     int choice = -1;
 
     while (choice != 0) {
-        char model[64];
+        ProviderKind kind = agemir_active_provider_kind();
+        char model[128];
         int is_auto = 0;
-        current_model(benchmark_tps, total_ram_mb(), model, sizeof(model), &is_auto);
+        agemir_resolve_provider_model(kind, benchmark_tps, model, sizeof(model), &is_auto);
 
         clean_screen();
         printf("%s\n\n", ui_strings[36]);
         printf("\t%s %s\n", ui_strings[41], username);
+        printf("\tProvider: %s\n", provider_kind_name(kind));
         printf("\t%s %s%s\n\n", ui_strings[42], model, is_auto ? " (auto)" : "");
-        printf("\t%s\n\t%s\n\t%s\n\t%s\n", ui_strings[37], ui_strings[38], ui_strings[39], ui_strings[40]);
+        printf("\t%s\n\t%s\n\t%s\n\t4. Provider & API\n\t%s\n",
+               ui_strings[37], ui_strings[38], ui_strings[39], ui_strings[40]);
         printf("\t%s ", ui_strings[4]);
         choice = read_int();
 
@@ -230,6 +487,8 @@ void settings_menu(int benchmark_tps) {
         } else if (choice == 3) {
             change_model(benchmark_tps);
             wait_for_enter();
+        } else if (choice == 4) {
+            configure_provider(benchmark_tps);
         } else if (choice != 0) {
             printf("%s\n", ui_strings[20]);
             wait_for_enter();
@@ -295,7 +554,10 @@ void handle_run_agent(const char* model, int is_auto) {
     }
 
     print_selected_model(model, is_auto);
-    run_agent(path, model);
+    ProviderConfig cfg;
+    agemir_build_provider_config(&cfg, model);
+    run_agent_with_provider(&cfg, path);
+    agemir_wipe_memory(&cfg, sizeof(cfg));
 }
 
 void handle_generate(const char* model, int is_auto, int benchmark_rate) {
@@ -325,12 +587,17 @@ void handle_generate(const char* model, int is_auto, int benchmark_rate) {
     }
 
     int graphical = ask_yes_no(ui_strings[60]);
-    if (is_auto && total_ram_mb() >= 12 * 1024 && benchmark_rate >= 10) {
+    ProviderKind active_kind = agemir_active_provider_kind();
+    if (active_kind == PROVIDER_OLLAMA && is_auto &&
+        total_ram_mb() >= 12 * 1024 && benchmark_rate >= 10) {
         model = "qwen2.5-coder:7b";
     }
     print_selected_model(model, is_auto);
     printf("%s\n", ui_strings[61]);
-    generate_project(model, name, project_path, description, graphical);
+    ProviderConfig cfg;
+    agemir_build_provider_config(&cfg, model);
+    generate_project_with_provider(&cfg, name, project_path, description, graphical);
+    agemir_wipe_memory(&cfg, sizeof(cfg));
 }
 
 // ==========================================
@@ -340,8 +607,9 @@ int agemir_cli_main(void) {
     load_language(get_or_prompt_language());
     get_or_prompt_username();
     load_model_catalog();
+    ProviderKind active_kind = agemir_active_provider_kind();
     int benchmark_rate = config_get_int("benchmark_v2", -1);
-    if (benchmark_rate < 0) {
+    if (benchmark_rate < 0 && active_kind == PROVIDER_OLLAMA) {
         benchmark_rate = run_hardware_benchmark();
         wait_for_enter();
     }
@@ -349,9 +617,11 @@ int agemir_cli_main(void) {
     int choice = -1;
     while (choice != 0) {
         int has_projects = config_project_count() > 0;
-        char model[64];
+        char model[128];
         int is_auto = 0;
-        current_model(benchmark_rate, total_ram_mb(), model, sizeof(model), &is_auto);
+        active_kind = agemir_active_provider_kind();
+        agemir_resolve_provider_model(active_kind, benchmark_rate, model,
+                                      sizeof(model), &is_auto);
 
         project_title();
 #if !OLLAMA_ENABLED
