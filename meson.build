@@ -57,3 +57,17 @@ test_env_probe = executable('test-env-probe',
   c_args: ['-DOLLAMA_ENABLED=0'],
   include_directories: include_directories('.'))
 test('test-env-probe', test_env_probe)
+
+test_provider = executable('test-provider',
+  'tests/test_provider.c',
+  c_args: ['-DOLLAMA_ENABLED=1'],
+  dependencies: [cjson_dep, curl_dep],
+  include_directories: include_directories('.'))
+test('test-provider', test_provider)
+
+test_provider_sim = executable('test-provider-sim',
+  'tests/test_provider.c',
+  c_args: ['-DOLLAMA_ENABLED=0'],
+  dependencies: [cjson_dep, curl_dep],
+  include_directories: include_directories('.'))
+test('test-provider-sim', test_provider_sim)
