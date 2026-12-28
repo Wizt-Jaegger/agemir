@@ -5,6 +5,10 @@
 #include "projectLibraries/agent.h"
 #include "projectLibraries/generator.h"
 
+#if !defined(_WIN32)
+#include <termios.h>
+#endif
+
 // ==========================================
 //      Hardware Benchmark
 // ==========================================
@@ -285,10 +289,13 @@ void change_model(int benchmark_tps) {
     }
 }
 
-static int read_line_strict(char* buffer, size_t size) {
+static int read_line_strict_raw(char* buffer, size_t size, int* got_eof) {
+    if (got_eof) *got_eof = 0;
     if (!buffer || size == 0) return 0;
     if (!fgets(buffer, (int)size, stdin)) {
-        exit(EXIT_SUCCESS);
+        if (got_eof) *got_eof = 1;
+        buffer[0] = '\0';
+        return 0;
     }
     size_t len = strcspn(buffer, "\r\n");
     if (buffer[len] != '\0') {
@@ -304,6 +311,56 @@ static int read_line_strict(char* buffer, size_t size) {
         }
     }
     return 1;
+}
+
+static int read_line_strict(char* buffer, size_t size) {
+    int got_eof = 0;
+    int ok = read_line_strict_raw(buffer, size, &got_eof);
+    if (got_eof) {
+        exit(EXIT_SUCCESS);
+    }
+    return ok;
+}
+
+static int read_secret_line_strict(char* buffer, size_t size) {
+    int got_eof = 0;
+    int ok = 0;
+#if defined(_WIN32)
+    HANDLE h_in = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD old_mode = 0;
+    int restored = 0;
+    if (h_in != INVALID_HANDLE_VALUE && GetConsoleMode(h_in, &old_mode)) {
+        if (SetConsoleMode(h_in, old_mode & ~ENABLE_ECHO_INPUT)) {
+            restored = 1;
+        }
+    }
+    ok = read_line_strict_raw(buffer, size, &got_eof);
+    if (restored) {
+        SetConsoleMode(h_in, old_mode);
+        printf("\n");
+        fflush(stdout);
+    }
+#else
+    struct termios old_tio;
+    int restored = 0;
+    if (isatty(fileno(stdin)) && tcgetattr(fileno(stdin), &old_tio) == 0) {
+        struct termios new_tio = old_tio;
+        new_tio.c_lflag &= ~(tcflag_t)ECHO;
+        if (tcsetattr(fileno(stdin), TCSANOW, &new_tio) == 0) {
+            restored = 1;
+        }
+    }
+    ok = read_line_strict_raw(buffer, size, &got_eof);
+    if (restored) {
+        tcsetattr(fileno(stdin), TCSANOW, &old_tio);
+        printf("\n");
+        fflush(stdout);
+    }
+#endif
+    if (got_eof) {
+        exit(EXIT_SUCCESS);
+    }
+    return ok;
 }
 
 void configure_provider(int benchmark_tps) {
@@ -407,7 +464,7 @@ void configure_provider(int benchmark_tps) {
             } else {
                 char key_input[260];
                 printf("Enter API key (blank clears stored key; never printed): ");
-                if (!read_line_strict(key_input, sizeof(key_input))) {
+                if (!read_secret_line_strict(key_input, sizeof(key_input))) {
                     printf("API key is too long (max 255 bytes).\n");
                 } else {
                     char* trimmed = trim(key_input);

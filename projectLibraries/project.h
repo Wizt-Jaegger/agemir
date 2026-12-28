@@ -142,6 +142,60 @@ int validate_project(const Project* project, char* error, size_t error_size) {
     return 1;
 }
 
+static int planner_is_end_style_line(const char* line, size_t line_len) {
+    size_t start = 0;
+    size_t end = line_len;
+    while (start < end && isspace((unsigned char)line[start])) start++;
+    while (end > start && isspace((unsigned char)line[end - 1])) end--;
+    return (end - start) == 9 && strncmp(line + start, "END_STYLE", 9) == 0;
+}
+
+static char* project_read_line(FILE* f, int* out_failed) {
+    if (out_failed) *out_failed = 0;
+    if (!f) {
+        if (out_failed) *out_failed = 1;
+        return NULL;
+    }
+
+    size_t cap = 256;
+    size_t len = 0;
+    char* buf = malloc(cap);
+    if (!buf) {
+        if (out_failed) *out_failed = 1;
+        return NULL;
+    }
+
+    int ch;
+    while ((ch = fgetc(f)) != EOF) {
+        if (len + 1 >= cap) {
+            if (cap > ((size_t)-1) / 2) {
+                free(buf);
+                if (out_failed) *out_failed = 1;
+                return NULL;
+            }
+            size_t new_cap = cap * 2;
+            char* grown = realloc(buf, new_cap);
+            if (!grown) {
+                free(buf);
+                if (out_failed) *out_failed = 1;
+                return NULL;
+            }
+            buf = grown;
+            cap = new_cap;
+        }
+        buf[len++] = (char)ch;
+        if (ch == '\n') break;
+    }
+
+    if (len == 0 && ch == EOF) {
+        free(buf);
+        if (ferror(f) && out_failed) *out_failed = 1;
+        return NULL;
+    }
+    buf[len] = '\0';
+    return buf;
+}
+
 int parse_template(const char* path, Project* project, char* error, size_t error_size) {
     FILE *f = fopen(path, "r");
     if (!f) {
@@ -149,29 +203,34 @@ int parse_template(const char* path, Project* project, char* error, size_t error
         return 0;
     }
 
-    char line[2048];
+    char* line = NULL;
     char goal[128] = "";
     int in_style = 0;
     int line_number = 0;
     int ok = 1;
+    int read_failed = 0;
 
-    while (ok && fgets(line, sizeof(line), f)) {
+    while (ok && (line = project_read_line(f, &read_failed)) != NULL) {
         line_number++;
         line[strcspn(line, "\r\n")] = '\0';
 
         if (in_style) {
-            char probe[2048];
-            snprintf(probe, sizeof(probe), "%s", line);
-            if (strcmp(trim(probe), "END_STYLE") == 0) {
+            if (planner_is_end_style_line(line, strlen(line))) {
                 in_style = 0;
             } else {
                 append_dynamic(&project->style, line);
             }
+            free(line);
+            line = NULL;
             continue;
         }
 
         char* text = trim(line);
-        if (text[0] == '\0' || text[0] == '#') continue;
+        if (text[0] == '\0' || text[0] == '#') {
+            free(line);
+            line = NULL;
+            continue;
+        }
 
         char* colon = strchr(text, ':');
         if (!colon) {
@@ -238,6 +297,14 @@ int parse_template(const char* path, Project* project, char* error, size_t error
             snprintf(error, error_size, "line %d: unknown field '%s'", line_number, key);
             ok = 0;
         }
+
+        free(line);
+        line = NULL;
+    }
+    free(line);
+    if (ok && read_failed) {
+        snprintf(error, error_size, "failed to read line %d from %s", line_number + 1, path);
+        ok = 0;
     }
     fclose(f);
 
@@ -699,14 +766,6 @@ static int planner_buf_append_field_lines(char** buf, size_t* len, size_t* cap,
     return 1;
 }
 
-static int planner_is_end_style_line(const char* line, size_t line_len) {
-    size_t start = 0;
-    size_t end = line_len;
-    while (start < end && isspace((unsigned char)line[start])) start++;
-    while (end > start && isspace((unsigned char)line[end - 1])) end--;
-    return (end - start) == 9 && strncmp(line + start, "END_STYLE", 9) == 0;
-}
-
 int parse_spec_json(const char* json, const char* forced_name, ProjectSpec* out,
                     char* err, size_t err_size) {
     if (err && err_size > 0) err[0] = '\0';
@@ -1128,8 +1187,12 @@ int validate_generated_plan_collect_errors(const Project* project,
         planner_append_error(errors, errors_size, "RULES must be within 1023 bytes");
         valid = 0;
     }
-    if (!project->style || project->style[0] == '\0' ||
-        strlen(project->style) > MAX_STYLE_BYTES) {
+    /* Ignore the single trailing newline appended by append_dynamic() on round-trip. */
+    size_t style_len = project->style ? strlen(project->style) : 0;
+    if (style_len > 0 && project->style[style_len - 1] == '\n') {
+        style_len--;
+    }
+    if (style_len == 0 || style_len > MAX_STYLE_BYTES) {
         planner_append_error(errors, errors_size,
                              "STYLE must contain a shared contract within %d bytes",
                              MAX_STYLE_BYTES);

@@ -496,6 +496,69 @@ static void test_compile_template_round_trips_parse_template(void) {
     teardown_resource_fixture(res_dir, saved_env, had_env);
 }
 
+static void test_parse_template_round_trips_max_style_line(void) {
+    char tmpl[] = "/tmp/agemir-planner-style8k-XXXXXX";
+    char saved_env[512];
+    int had_env = 0;
+    char *res_dir = setup_resource_fixture(tmpl, saved_env, sizeof(saved_env), &had_env);
+
+    Project *orig = calloc(1, sizeof(Project));
+    CHECK(orig != NULL);
+    strcpy(orig->name, "long_style_app");
+    strcpy(orig->objective, "Verify 8192-byte single-line style round-trip");
+    strcpy(orig->tech_stack, "C11");
+    strcpy(orig->rules, "Preserve long style lines");
+
+    orig->style = malloc(MAX_STYLE_BYTES + 1u);
+    CHECK(orig->style != NULL);
+    memset(orig->style, 's', MAX_STYLE_BYTES);
+    orig->style[MAX_STYLE_BYTES] = '\0';
+
+    orig->task_count = 1;
+    strcpy(orig->tasks[0].goal, "Verify");
+    strcpy(orig->tasks[0].description, "Run smoke check");
+    strcpy(orig->tasks[0].verify, "echo ok");
+    orig->tasks[0].is_command = 1;
+
+    char *compiled = compile_project_to_template(orig);
+    CHECK(compiled != NULL);
+
+    char tpl_path[512];
+    int n = snprintf(tpl_path, sizeof(tpl_path), "%s/long_style_template.txt", res_dir);
+    CHECK(n > 0 && (size_t)n < sizeof(tpl_path));
+    write_file_bytes(tpl_path, compiled);
+    free(compiled);
+
+    Project *parsed = calloc(1, sizeof(Project));
+    CHECK(parsed != NULL);
+    char err[2048] = "";
+    int ok = parse_template(tpl_path, parsed, err, sizeof(err));
+    if (!ok) {
+        fprintf(stderr, "parse_template failed on 8192-byte style: %s\n", err);
+        abort();
+    }
+
+    CHECK(parsed->style != NULL);
+    size_t parsed_len = strlen(parsed->style);
+    CHECK(parsed_len == MAX_STYLE_BYTES + 1u);
+    CHECK(parsed->style[MAX_STYLE_BYTES] == '\n');
+    CHECK(memcmp(parsed->style, orig->style, MAX_STYLE_BYTES) == 0);
+    CHECK(strchr(parsed->style, '\n') == parsed->style + MAX_STYLE_BYTES);
+
+    int valid = validate_generated_plan_collect_errors(parsed, err, sizeof(err));
+    if (!valid) {
+        fprintf(stderr, "validate_generated_plan_collect_errors failed on 8192-byte style: %s\n", err);
+        abort();
+    }
+
+    CHECK(unlink(tpl_path) == 0);
+    free(orig->style);
+    free(orig);
+    free(parsed->style);
+    free(parsed);
+    teardown_resource_fixture(res_dir, saved_env, had_env);
+}
+
 static int remove_tree(const char *path) {
     struct stat st;
     if (lstat(path, &st) != 0) return 0;
@@ -1029,6 +1092,7 @@ int main(void) {
     test_validate_collects_all_errors();
     test_parse_stage_jsons_and_style_limit();
     test_compile_template_round_trips_parse_template();
+    test_parse_template_round_trips_max_style_line();
     test_planner_full_pipeline_happy_path();
     test_planner_repairs_stage1_and_stage2_with_own_schemas();
     test_planner_repairs_stage3_multiple_errors();

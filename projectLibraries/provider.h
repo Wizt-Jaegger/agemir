@@ -1187,20 +1187,22 @@ int provider_complete(const ProviderConfig *cfg, const ProviderRequest *req,
         resp_body &&
         (provider_strcasestr_bool(resp_body, "json_schema") ||
          provider_strcasestr_bool(resp_body, "response_format"))) {
-        free(resp_body);
-        resp_body = NULL;
-
         cJSON *fallback_rf = cJSON_CreateObject();
         if (fallback_rf && cJSON_AddStringToObject(fallback_rf, "type", "json_object")) {
-            cJSON_ReplaceItemInObjectCaseSensitive(req_json, "response_format", fallback_rf);
-            char *fallback_body = cJSON_PrintUnformatted(req_json);
-            if (fallback_body) {
-                free(body);
-                body = fallback_body;
-                trans_err[0] = '\0';
-                resp->used_fallback = 1;
-                rc = provider_dispatch("POST", url, headers, header_count, body, timeout,
-                                       &status, &resp_body, trans_err, sizeof(trans_err));
+            if (!cJSON_ReplaceItemInObjectCaseSensitive(req_json, "response_format", fallback_rf)) {
+                cJSON_Delete(fallback_rf);
+            } else {
+                char *fallback_body = cJSON_PrintUnformatted(req_json);
+                if (fallback_body) {
+                    free(resp_body);
+                    resp_body = NULL;
+                    free(body);
+                    body = fallback_body;
+                    trans_err[0] = '\0';
+                    resp->used_fallback = 1;
+                    rc = provider_dispatch("POST", url, headers, header_count, body, timeout,
+                                           &status, &resp_body, trans_err, sizeof(trans_err));
+                }
             }
         } else {
             cJSON_Delete(fallback_rf);

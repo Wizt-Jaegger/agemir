@@ -611,9 +611,7 @@ int generate_project_with_provider(const ProviderConfig* provider_cfg,
 
         char val_err[GENERATOR_ERROR_BUF_SIZE] = "";
         int valid_ok = 0;
-        if (project->task_count > 0) {
-            valid_ok = validate_generated_plan_collect_errors(project, val_err, sizeof(val_err));
-        } else if (parsed_ok) {
+        if (project->task_count > 0 || parsed_ok) {
             valid_ok = validate_generated_plan_collect_errors(project, val_err, sizeof(val_err));
         }
 
