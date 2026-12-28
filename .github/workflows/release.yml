@@ -150,7 +150,7 @@ jobs:
 
           tar -czf "dist/${pkg_name}-source.tar.gz" -C dist "$pkg_name"
           echo "=== Tarball verification ==="
-          tar -tzf "dist/${pkg_name}-source.tar.gz" | head -n 30
+          tar -tzf "dist/${pkg_name}-source.tar.gz"
           ls -lh "dist/${pkg_name}-source.tar.gz"
 
       - name: Upload macOS source bundle artifact
