@@ -63,6 +63,13 @@ Local models need a lot of RAM, and their context degrades in long chats. Agemir
 > [!NOTE]
 > On Linux, the Ollama installer asks for `sudo`.
 
+### Prebuilt releases
+
+Download native builds from [GitHub Releases](https://github.com/Wizt-Jaegger/agemir/releases):
+- **Linux x86_64:** `Agemir-<version>-x86_64.AppImage` (tested with headless `xvfb-run` launch smoke on Ubuntu CI).
+- **Windows x86_64:** `Agemir-<version>-windows-x86_64.zip` (portable GTK4 GUI `agemir.exe`, `agemir-cli.exe`, DLLs, resources, and `Agemir.cmd`) plus standalone `agemir-cli-<version>-windows-x86_64.exe` (built and smoke-tested natively on Windows MSYS2 UCRT64 CI).
+- **macOS arm64 (`.dmg`):** `Agemir-<version>-macos-arm64.dmg` (unsigned `.app` bundle built on headless macOS CI). **Note:** the macOS `.dmg` (Apple) release was **only tested statically** (binary/plist/library relocation checks plus C-core unit tests on macOS CI); interactive macOS desktop launch and Apple Developer notarization have not yet been verified.
+
 ## 🧭 Main menu
 
 | # | Option | Description |
@@ -300,6 +307,13 @@ Los modelos locales necesitan mucha RAM y su contexto se degrada en conversacion
 
 > [!NOTE]
 > En Linux, el instalador de Ollama solicita `sudo`.
+
+### Versiones precompiladas (Releases)
+
+Descarga compilaciones nativas desde [GitHub Releases](https://github.com/Wizt-Jaegger/agemir/releases):
+- **Linux x86_64:** `Agemir-<version>-x86_64.AppImage` (probado con arranque sin cabeza `xvfb-run` en CI de Ubuntu).
+- **Windows x86_64:** `Agemir-<version>-windows-x86_64.zip` (paquete portátil con GUI GTK4 `agemir.exe`, `agemir-cli.exe`, DLLs, recursos y `Agemir.cmd`) más `agemir-cli-<version>-windows-x86_64.exe` (compilado y probado nativamente en CI de Windows MSYS2 UCRT64).
+- **macOS arm64 (`.dmg`):** `Agemir-<version>-macos-arm64.dmg` (paquete `.app` sin firmar compilado en CI de macOS sin pantalla). **Nota:** la versión `.dmg` para macOS (Apple) **solo fue probada de forma estática** (verificación de plist, binarios, reubicación de librerías y pruebas unitarias del núcleo C en CI); el arranque gráfico interactivo en macOS y la notarización de Apple Developer aún no están verificados.
 
 ## 🧭 Menú principal
 

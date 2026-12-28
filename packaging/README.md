@@ -4,11 +4,11 @@ Packaging is intentionally gated on a successful Linux GTK window smoke. That
 gate is stable locally, but the output formats have different verification
 status:
 
-| Platform | Recipe | Status in this checkout |
+| Platform | Recipe | Status |
 | --- | --- | --- |
-| Linux x86_64 | `linux/appimage/build.sh` | Meson AppDir staging and AppRun UI smoke passed; final `.AppImage` assembly is unverified because linuxdeploy and its GTK plugin are unavailable. |
-| Windows x86_64 | `windows/build.sh` | Recipe only; unverified until run in MSYS2 UCRT64 on Windows. Produces a portable folder containing `agemir.exe`, DLL dependencies, GTK data, resources, and a `.cmd` launcher. |
-| macOS | `macos/build.sh` | Recipe only; unverified until run in a GTK-OSX jhbuild environment on macOS. Produces an `.app` and `.dmg`. |
+| Linux x86_64 | `linux/appimage/build.sh` | Automated in `.github/workflows/release.yml` (`ubuntu-24.04`) with `meson test` and headless `xvfb-run` AppImage launch smoke. |
+| Windows x86_64 | `windows/build.sh` | Automated in `.github/workflows/release.yml` (`windows-latest` MSYS2 UCRT64) with native `windows-smoke` test, DLL check, and `agemir-cli.exe` EOF smoke. Produces a portable `.zip` (`agemir.exe` + `agemir-cli.exe` + DLLs + GTK data + `Agemir.cmd`) and standalone `agemir-cli-*.exe`. |
+| macOS arm64 | `macos/build.sh` / CI Homebrew job | Automated in `.github/workflows/release.yml` (`macos-latest`). Compiles and runs C/core unit tests on macOS CI; **the `.dmg`/`.app` GUI release is unsigned and only tested statically** (`plutil`, `file`, `otool -L`) — interactive macOS GUI click-through is unverified. |
 
 All package launchers point the C core at bundled read-only resources and put
 mutable config and credentials in the user's config directory. Direct CLI and
@@ -54,5 +54,6 @@ The recipe uses gtk-mac-bundler to collect the GTK runtime into an `.app`, then
 create-dmg to make `dist/Agemir.dmg`. The bundle configuration and launcher are
 provisional until a macOS host verifies the resulting app and DMG.
 
-No Windows or macOS artifact has been built or tested in this checkout. No
-recipe uploads or publishes an artifact.
+Releases are built and published by `.github/workflows/release.yml` when a `v*`
+tag is pushed (or via manual `workflow_dispatch`). The macOS `.dmg` bundle is
+unsigned and only tested statically in CI.

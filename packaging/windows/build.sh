@@ -36,11 +36,13 @@ else
     meson setup "$build_dir" "$repo_root" --prefix=/ --buildtype=release
 fi
 meson compile -C "$build_dir"
+meson test -C "$build_dir" --print-errorlogs
 
 rm -rf "$stage_dir" "$bundle_dir"
 mkdir -p "$stage_dir" "$bundle_dir"
 DESTDIR="$stage_dir" meson install -C "$build_dir"
 cp "$stage_dir/bin/agemir.exe" "$bundle_dir/agemir.exe"
+cp "$stage_dir/bin/agemir-cli.exe" "$bundle_dir/agemir-cli.exe"
 cp -R "$stage_dir/share/agemir/resources" "$bundle_dir/resources"
 
 ldd "$bundle_dir/agemir.exe" | awk '$2 == "=>" && $3 ~ /^\// { print $3 }' |

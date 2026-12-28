@@ -41,47 +41,53 @@ install_subdir('resources/languages', install_dir: agemir_resource_dir)
 install_subdir('resources/templates', install_dir: agemir_resource_dir)
 install_subdir('resources/UI_templates_Agents', install_dir: agemir_resource_dir)
 
-api_smoke = executable('api-smoke', 'tests/api_smoke.c',
+windows_smoke = executable('windows-smoke', 'tests/windows_smoke.c',
   dependencies: core_dep)
-test('api-smoke', api_smoke)
+test('windows-smoke', windows_smoke)
 
-api_simulation_smoke = executable('api-simulation-smoke',
-  ['tests/api_simulation_smoke.c', 'agemir_api.c'],
-  c_args: ['-DOLLAMA_ENABLED=0'],
-  dependencies: [threads, cjson_dep, curl_dep, m_dep],
-  include_directories: include_directories('.'))
-test('api-simulation-smoke', api_simulation_smoke)
+if host_machine.system() != 'windows'
+  api_smoke = executable('api-smoke', 'tests/api_smoke.c',
+    dependencies: core_dep)
+  test('api-smoke', api_smoke)
 
-test_env_probe = executable('test-env-probe',
-  'tests/test_env_probe.c',
-  c_args: ['-DOLLAMA_ENABLED=0'],
-  include_directories: include_directories('.'))
-test('test-env-probe', test_env_probe)
+  api_simulation_smoke = executable('api-simulation-smoke',
+    ['tests/api_simulation_smoke.c', 'agemir_api.c'],
+    c_args: ['-DOLLAMA_ENABLED=0'],
+    dependencies: [threads, cjson_dep, curl_dep, m_dep],
+    include_directories: include_directories('.'))
+  test('api-simulation-smoke', api_simulation_smoke)
 
-test_provider = executable('test-provider',
-  'tests/test_provider.c',
-  c_args: ['-DOLLAMA_ENABLED=1'],
-  dependencies: [cjson_dep, curl_dep],
-  include_directories: include_directories('.'))
-test('test-provider', test_provider)
+  test_env_probe = executable('test-env-probe',
+    'tests/test_env_probe.c',
+    c_args: ['-DOLLAMA_ENABLED=0'],
+    include_directories: include_directories('.'))
+  test('test-env-probe', test_env_probe)
 
-test_provider_sim = executable('test-provider-sim',
-  'tests/test_provider.c',
-  c_args: ['-DOLLAMA_ENABLED=0'],
-  dependencies: [cjson_dep, curl_dep],
-  include_directories: include_directories('.'))
-test('test-provider-sim', test_provider_sim)
+  test_provider = executable('test-provider',
+    'tests/test_provider.c',
+    c_args: ['-DOLLAMA_ENABLED=1'],
+    dependencies: [cjson_dep, curl_dep],
+    include_directories: include_directories('.'))
+  test('test-provider', test_provider)
 
-test_layered_planner = executable('test-layered-planner',
-  'tests/test_layered_planner.c',
-  c_args: ['-DOLLAMA_ENABLED=0'],
-  dependencies: [cjson_dep, curl_dep],
-  include_directories: include_directories('.'))
-test('test-layered-planner', test_layered_planner)
+  test_provider_sim = executable('test-provider-sim',
+    'tests/test_provider.c',
+    c_args: ['-DOLLAMA_ENABLED=0'],
+    dependencies: [cjson_dep, curl_dep],
+    include_directories: include_directories('.'))
+  test('test-provider-sim', test_provider_sim)
 
-test_layered_builder = executable('test-layered-builder',
-  'tests/test_layered_builder.c',
-  c_args: ['-DOLLAMA_ENABLED=1'],
-  dependencies: [cjson_dep, curl_dep],
-  include_directories: include_directories('.'))
-test('test-layered-builder', test_layered_builder)
+  test_layered_planner = executable('test-layered-planner',
+    'tests/test_layered_planner.c',
+    c_args: ['-DOLLAMA_ENABLED=0'],
+    dependencies: [cjson_dep, curl_dep],
+    include_directories: include_directories('.'))
+  test('test-layered-planner', test_layered_planner)
+
+  test_layered_builder = executable('test-layered-builder',
+    'tests/test_layered_builder.c',
+    c_args: ['-DOLLAMA_ENABLED=1'],
+    dependencies: [cjson_dep, curl_dep],
+    include_directories: include_directories('.'))
+  test('test-layered-builder', test_layered_builder)
+endif
