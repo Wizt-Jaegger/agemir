@@ -51,3 +51,9 @@ api_simulation_smoke = executable('api-simulation-smoke',
   dependencies: [threads, cjson_dep, curl_dep, m_dep],
   include_directories: include_directories('.'))
 test('api-simulation-smoke', api_simulation_smoke)
+
+test_env_probe = executable('test-env-probe',
+  'tests/test_env_probe.c',
+  c_args: ['-DOLLAMA_ENABLED=0'],
+  include_directories: include_directories('.'))
+test('test-env-probe', test_env_probe)
