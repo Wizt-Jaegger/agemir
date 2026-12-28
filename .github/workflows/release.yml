@@ -1,4 +1,4 @@
-name: Release
+name: Release Multi-Platform Installers
 
 on:
   push:
@@ -7,18 +7,19 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to publish (for manual runs)'
-        required: false
+        description: 'Release tag to publish (e.g. v1.0.0)'
+        required: true
         default: 'v1.0.0'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  linux-appimage:
+  build-linux:
+    name: Build Linux (.AppImage)
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install build and AppImage dependencies
@@ -57,20 +58,21 @@ jobs:
           echo "AppImage smoke exit code: $rc"
           test "$rc" -eq 124
 
-      - name: Upload Linux AppImage
+      - name: Upload Linux AppImage artifact
         uses: actions/upload-artifact@v4
         with:
-          name: linux-appimage
+          name: installer-linux
           path: dist/Agemir-*-x86_64.AppImage
           if-no-files-found: error
 
-  windows-exe:
+  build-windows:
+    name: Build Windows (.zip & .exe)
     runs-on: windows-latest
     defaults:
       run:
         shell: msys2 {0}
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Setup MSYS2 UCRT64
@@ -115,128 +117,131 @@ jobs:
           cp "$bundle/agemir-cli.exe" "dist/agemir-cli-${version}-windows-x86_64.exe"
           (cd dist && zip -r "Agemir-${version}-windows-x86_64.zip" Agemir-windows-x86_64)
 
-      - name: Upload Windows artifacts
+      - name: Upload Windows installer artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: windows-exe
+          name: installer-windows
           path: |
             dist/Agemir-*-windows-x86_64.zip
             dist/agemir-cli-*-windows-x86_64.exe
           if-no-files-found: error
 
-  macos-dmg:
-    runs-on: macos-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install Homebrew dependencies
-        run: |
-          brew update
-          brew install meson ninja pkg-config gtkmm4 libadwaita dylibbundler
-
-      - name: Configure, compile, and test natively on macOS
-        run: |
-          prefix="$PWD/packaging/out/macos-prefix"
-          meson setup build-macos . --prefix="$prefix" --buildtype=release
-          meson compile -C build-macos
-          meson test -C build-macos --print-errorlogs
-          meson install -C build-macos
-
-      - name: Stage Agemir.app, run static checks, and build DMG
-        run: |
-          set -euo pipefail
-          prefix="$PWD/packaging/out/macos-prefix"
-          stage="$PWD/packaging/out/macos"
-          app="$stage/Agemir.app"
-          version="$(sed -n "s/^project('agemir'.*version: '\([^']*\)'.*/\1/p" meson.build | head -n 1)"
-
-          rm -rf "$stage" dist
-          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/agemir" "$app/Contents/Frameworks" dist
-
-          sed "s/@VERSION@/$version/g" packaging/macos/Info.plist > "$app/Contents/Info.plist"
-          cp packaging/macos/launcher.sh "$app/Contents/MacOS/agemir"
-          chmod 755 "$app/Contents/MacOS/agemir"
-          cp "$prefix/bin/agemir" "$app/Contents/MacOS/agemir-bin"
-          chmod 755 "$app/Contents/MacOS/agemir-bin"
-          cp "$prefix/bin/agemir-cli" "$app/Contents/MacOS/agemir-cli"
-          chmod 755 "$app/Contents/MacOS/agemir-cli"
-          cp -R "$prefix/share/agemir/resources" "$app/Contents/Resources/agemir/resources"
-
-          brew_prefix="$(brew --prefix)"
-          if [ -d "$brew_prefix/share/glib-2.0/schemas" ]; then
-            mkdir -p "$app/Contents/Resources/glib-2.0"
-            cp -R "$brew_prefix/share/glib-2.0/schemas" "$app/Contents/Resources/glib-2.0/"
-          fi
-
-          dylibbundler -od -b \
-            -x "$app/Contents/MacOS/agemir-bin" \
-            -x "$app/Contents/MacOS/agemir-cli" \
-            -d "$app/Contents/Frameworks" \
-            -p @executable_path/../Frameworks/
-
-          echo "=== Static macOS bundle verification ==="
-          plutil -lint "$app/Contents/Info.plist"
-          file "$app/Contents/MacOS/agemir-bin" "$app/Contents/MacOS/agemir-cli"
-          otool -L "$app/Contents/MacOS/agemir-bin"
-          if otool -L "$app/Contents/MacOS/agemir-bin" | grep -E '/(opt/homebrew|usr/local)/'; then
-            echo "WARNING: non-relocated Homebrew/local library references remain in agemir-bin" >&2
-          fi
-
-          hdiutil create -volname "Agemir" -srcfolder "$app" -ov -format UDZO \
-            "dist/Agemir-${version}-macos-arm64.dmg"
-          ls -lh dist/
-
-      - name: Upload macOS DMG
-        uses: actions/upload-artifact@v4
-        with:
-          name: macos-dmg
-          path: dist/Agemir-*-macos-arm64.dmg
-          if-no-files-found: error
-
-  release:
-    needs: [linux-appimage, windows-exe, macos-dmg]
+  package-macos:
+    name: Package macOS source bundle (.tar.gz + README)
     runs-on: ubuntu-24.04
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Assemble macOS source archive with build README
+        run: |
+          set -euo pipefail
+          version="$(sed -n "s/^project('agemir'.*version: '\([^']*\)'.*/\1/p" meson.build | head -n 1)"
+          pkg_name="Agemir-${version}-macos"
+          stage="dist/${pkg_name}"
+          rm -rf dist
+          mkdir -p "$stage/packaging"
+
+          cp packaging/macos/README-macOS.md "$stage/README-macOS.md"
+          cp Agemir.c agemir_api.h agemir_api.c meson.build Makefile LICENSE "$stage/"
+          cp -R projectLibraries third_party resources ui "$stage/"
+          rm -rf "$stage/resources/config"
+          cp -R packaging/macos "$stage/packaging/macos"
+
+          tar -czf "dist/${pkg_name}-source.tar.gz" -C dist "$pkg_name"
+          echo "=== Tarball verification ==="
+          tar -tzf "dist/${pkg_name}-source.tar.gz" | head -n 30
+          ls -lh "dist/${pkg_name}-source.tar.gz"
+
+      - name: Upload macOS source bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-macos
+          path: dist/Agemir-*-macos-source.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs:
+      - build-linux
+      - build-windows
+      - package-macos
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download all release artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: installer-*
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Generate SHA-256 checksums
         run: |
           cd release-assets
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Publish GitHub Release
+      - name: Prepare bilingual release notes
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          VERSION="$(sed -n "s/^project('agemir'.*version: '\([^']*\)'.*/\1/p" meson.build | head -n 1)"
+          cat > release-notes.md <<EOF
+          ## Español
+
+          **Agemir ${RELEASE_TAG}** — Motor agéntico offline-first en C11/C++17 con pipeline por etapas validado por JSON Schema y soporte opcional de proveedores HTTP unificados (Ollama local por defecto, Gemini, OpenAI/compatible y Anthropic).
+
+          ### Paquetes Incluidos
+
+          - **Linux (x86_64 — AppImage portable):** \`Agemir-${VERSION}-x86_64.AppImage\`
+            \`\`\`bash
+            chmod +x Agemir-${VERSION}-x86_64.AppImage
+            ./Agemir-${VERSION}-x86_64.AppImage
+            \`\`\`
+          - **Windows (x64 — Paquete portátil GUI + CLI):** \`Agemir-${VERSION}-windows-x86_64.zip\` (contiene \`agemir.exe\`, \`agemir-cli.exe\`, DLLs, recursos y \`Agemir.cmd\`)
+          - **Windows (x64 — CLI independiente):** \`agemir-cli-${VERSION}-windows-x86_64.exe\`
+          - **macOS (Código fuente + guía):** \`Agemir-${VERSION}-macos-source.tar.gz\` (incluye \`README-macOS.md\` con instrucciones para compilar y ejecutar el CLI o la GUI GTK4 en macOS)
+          - **Verificación de integridad:** \`SHA256SUMS.txt\`
+
+          > **Nota sobre compilaciones sin firma y macOS:** En Windows SmartScreen haz clic en *Más información -> Ejecutar de todas formas*. En lugar de un \`.dmg\` precompilado, macOS se distribuye como paquete comprimido con \`README-macOS.md\`; **las rutas de código para macOS solo se probaron de forma estática** (sin verificación interactiva de GUI ni notarización de Apple Developer). Verifica tu descarga con \`SHA256SUMS.txt\`.
+
+          ---
+
+          ## English
+
+          **Agemir ${RELEASE_TAG}** — Offline-first C11/C++17 agentic engine with a multi-stage JSON-Schema-driven pipeline and unified local/online HTTP providers (Ollama local default, plus Gemini, OpenAI/compatible, and Anthropic).
+
+          ### Included Assets
+
+          - **Linux (x86_64 — Portable AppImage):** \`Agemir-${VERSION}-x86_64.AppImage\`
+            \`\`\`bash
+            chmod +x Agemir-${VERSION}-x86_64.AppImage
+            ./Agemir-${VERSION}-x86_64.AppImage
+            \`\`\`
+          - **Windows (x64 — Portable GUI + CLI bundle):** \`Agemir-${VERSION}-windows-x86_64.zip\` (contains \`agemir.exe\`, \`agemir-cli.exe\`, DLLs, resources, and \`Agemir.cmd\`)
+          - **Windows (x64 — Standalone CLI):** \`agemir-cli-${VERSION}-windows-x86_64.exe\`
+          - **macOS (Source archive + README):** \`Agemir-${VERSION}-macos-source.tar.gz\` (includes \`README-macOS.md\` with instructions to build and run the CLI or GTK4 UI on macOS)
+          - **Integrity checksums:** \`SHA256SUMS.txt\`
+
+          > **Note on unsigned builds & macOS:** On Windows SmartScreen, click *More info -> Run anyway*. Instead of a prebuilt \`.dmg\`, macOS ships as a compressed source archive with \`README-macOS.md\`; **the macOS paths were only tested statically** (no interactive macOS GUI click-through or Apple Developer notarization yet). Verify file integrity anytime against \`SHA256SUMS.txt\`.
+          EOF
+
+      - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
-          set -euo pipefail
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            tag="${GITHUB_REF#refs/tags/}"
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" release-assets/* --clobber
+            gh release edit "${RELEASE_TAG}" --title "Agemir ${RELEASE_TAG}" --notes-file release-notes.md
           else
-            tag="${{ github.event.inputs.tag || 'v1.0.0' }}"
-          fi
-          cat > release-notes.md <<'EOF'
-          ## Agemir — Layered Pipeline & Unified Providers
-
-          ### Assets
-          - **Linux x86_64:** `Agemir-1.0.0-x86_64.AppImage` (GTK4 UI + bundled runtime; tested via headless `xvfb-run` smoke on Ubuntu 24.04).
-          - **Windows x86_64:** `Agemir-1.0.0-windows-x86_64.zip` (portable GTK4 GUI `agemir.exe` + `agemir-cli.exe` + DLLs + `Agemir.cmd` launcher) and standalone `agemir-cli-1.0.0-windows-x86_64.exe`. Built and smoke-tested natively on Windows MSYS2 UCRT64.
-          - **macOS arm64:** `Agemir-1.0.0-macos-arm64.dmg` (unsigned `.app` bundle). Built and unit-tested natively on macOS CI; **the `.dmg`/`.app` GUI launch was only tested statically** (no interactive macOS click-through or Apple Developer notarization yet).
-          - **Checksums:** `SHA256SUMS.txt`
-
-          ### Highlights
-          - Multi-stage JSON-Schema-driven project planner (Layer 0 env probe → Spec → Architecture → Tasks → deterministic C validator/repair → template compiler).
-          - Upgraded builder with parent-dir scaffolding, project file-tree context, configurable 16 KB / 64 KB budgets, warm retries (`keep_alive_seconds = 300`) with single `POST /api/chat` (`keep_alive: 0`) unload, rolling retry history, fixed verify feedback logging, and truncation-safe edit mode.
-          - Unified C11 HTTP+JSON provider layer (offline-first Ollama default + optional Google Gemini Interactions API, OpenAI/OpenAI-compatible Chat Completions with `json_object` fallback, and Anthropic Messages API) with `0600` credentials storage and streaming secret redaction.
-          EOF
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$tag" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
-            gh release edit "$tag" --notes-file release-notes.md --repo "$GITHUB_REPOSITORY"
-          else
-            gh release create "$tag" release-assets/* --title "Agemir $tag" --notes-file release-notes.md --repo "$GITHUB_REPOSITORY"
+            gh release create "${RELEASE_TAG}" release-assets/* \
+              --title "Agemir ${RELEASE_TAG}" \
+              --notes-file release-notes.md
           fi

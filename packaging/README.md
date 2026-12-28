@@ -8,7 +8,7 @@ status:
 | --- | --- | --- |
 | Linux x86_64 | `linux/appimage/build.sh` | Automated in `.github/workflows/release.yml` (`ubuntu-24.04`) with `meson test` and headless `xvfb-run` AppImage launch smoke. |
 | Windows x86_64 | `windows/build.sh` | Automated in `.github/workflows/release.yml` (`windows-latest` MSYS2 UCRT64) with native `windows-smoke` test, DLL check, and `agemir-cli.exe` EOF smoke. Produces a portable `.zip` (`agemir.exe` + `agemir-cli.exe` + DLLs + GTK data + `Agemir.cmd`) and standalone `agemir-cli-*.exe`. |
-| macOS arm64 | `macos/build.sh` / CI Homebrew job | Automated in `.github/workflows/release.yml` (`macos-latest`). Compiles and runs C/core unit tests on macOS CI; **the `.dmg`/`.app` GUI release is unsigned and only tested statically** (`plutil`, `file`, `otool -L`) — interactive macOS GUI click-through is unverified. |
+| macOS | `macos/README-macOS.md` (`macos/build.sh` optional) | Automated in `.github/workflows/release.yml` as `Agemir-<version>-macos-source.tar.gz` containing `README-macOS.md` and build sources (no prebuilt `.dmg` in release). **macOS paths are only tested statically** — no interactive macOS GUI click-through or Apple Developer notarization yet. |
 
 All package launchers point the C core at bundled read-only resources and put
 mutable config and credentials in the user's config directory. Direct CLI and
@@ -46,14 +46,15 @@ credentials paths (`AGEMIR_CREDENTIALS_FILE=%APPDATA%\Agemir\credentials.txt`)
 before starting `agemir.exe`. The executable is included directly for
 integrations that set those environment variables themselves.
 
-## macOS disk image
+## macOS package (source archive + README)
 
-Run `packaging/macos/build.sh` on macOS from a GTK-OSX jhbuild environment
-that has Meson, Ninja, `curl` (`libcurl`), gtkmm4, and libadwaita available.
-The recipe uses gtk-mac-bundler to collect the GTK runtime into an `.app`, then
-create-dmg to make `dist/Agemir.dmg`. The bundle configuration and launcher are
-provisional until a macOS host verifies the resulting app and DMG.
+GitHub Releases ship `Agemir-<version>-macos-source.tar.gz` containing
+`README-macOS.md` with step-by-step instructions to build the CLI (`make all`
+with Apple Clang + `libcurl`) or the GTK4 UI (`meson` + Homebrew `gtkmm4` /
+`libadwaita`). A provisional `packaging/macos/build.sh` recipe for GTK-OSX
+`jhbuild` + `gtk-mac-bundler` + `create-dmg` remains included if you want to
+build an `.app` / `.dmg` locally.
 
 Releases are built and published by `.github/workflows/release.yml` when a `v*`
-tag is pushed (or via manual `workflow_dispatch`). The macOS `.dmg` bundle is
-unsigned and only tested statically in CI.
+tag is pushed (or via manual `workflow_dispatch`). macOS code paths are only
+tested statically; no prebuilt `.dmg` is published in releases.
